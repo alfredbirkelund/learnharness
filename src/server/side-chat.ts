@@ -4,6 +4,7 @@
  * is append-only; a live helper never delays the teacher. */
 import { createHash, randomUUID } from "node:crypto";
 import { emit } from "../core/events.ts";
+import { beginWork, getSyncHold, isSyncHoldError, SyncHoldError } from "../core/sync-hold.ts";
 import type { ChatRecord, SideChatMessage, SideChatThread } from "../core/contracts.ts";
 import type { ChatStore } from "../core/ports.ts";
 import { failedOutputCallIds, newMessageId, userFacingTextOf } from "../core/native-messages.ts";
@@ -187,6 +188,11 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 
 	async function ask(chatId: string, input: SideAskInput): Promise<Response> {
+		const activeHold = getSyncHold();
+		if (activeHold) {
+			const err = new SyncHoldError(activeHold);
+			return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503 });
+		}
 		await deps.beforeAsk?.(chatId);
 		const initial = read(chatId);
 		if (!initial) return Response.json({ error: "Unknown chat" }, { status: 404 });
@@ -273,6 +279,15 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 			? current.map((entry) => entry.id === thread.id ? thread : entry) : [...current, thread], writeOptions);
 		if (!stored) return Response.json({ error: "Unknown chat" }, { status: 404 });
 		clearSettlementError(chatId, thread.id);
+		let releaseWork: (() => void) | undefined;
+		try {
+			releaseWork = beginWork("side-chat", `${chatId}:${thread.id}`);
+		} catch (error) {
+			if (isSyncHoldError(error)) {
+				return Response.json({ error: error.message, code: error.code, hold: error.hold }, { status: 503 });
+			}
+			throw error;
+		}
 		const nativeKey = JSON.stringify(["side-thread", nativeNamespace, chatId, thread.id]);
 		const nativeOwner = nativeSideOwner(chatId, thread);
 		const run: SideRun = {
@@ -367,6 +382,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 				if (terminal) broadcast({ type: "done", thread: terminal });
 				else if (native) broadcast({ type: "error", error: "The side conversation changed or was removed." });
 				run.listeners.clear();
+				releaseWork?.();
 			}
 		})();
 		return responseFor(chatId, thread, run);

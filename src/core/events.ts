@@ -41,6 +41,10 @@ export interface ServerEvents {
 	"plugins-changed": { communityEnabled?: boolean };
 	/** Live-only, plugin-scoped notifications. Reconnect requires snapshot resync. */
 	"plugin-message": { pluginId: string; topic: string; data?: unknown };
+	/** Exclusive sync hold state changed (acquired or released). */
+	"sync-hold-changed": { held: boolean; owner?: string; reason?: string };
+	/** Learning data changed on disk after a sync pull; open views should refresh. */
+	"sync-reloaded": { timestamp: string; reason?: string; changedFiles?: string[] };
 }
 
 export type ServerEventType = keyof ServerEvents;
@@ -61,6 +65,8 @@ export const SERVER_EVENT_TYPES = [
 	"side-chats-changed",
 	"plugins-changed",
 	"plugin-message",
+	"sync-hold-changed",
+	"sync-reloaded",
 ] as const satisfies readonly ServerEventType[];
 
 /** One notification: distribute over the vocabulary so narrowing `type`

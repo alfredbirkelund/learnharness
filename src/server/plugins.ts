@@ -24,6 +24,7 @@ import type { AgentBuildOptions } from "../agent/teacher-agent.ts";
 import { stores } from "./stores.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
 import { compactionInFlight } from "./compaction.ts";
+import { createPluginHostServices, SYNC_LIFECYCLE_IPC_CHANNEL } from "./sync-hold.ts";
 
 export const pluginDirectory = path.join(/* turbopackIgnore: true */ PATHS.data, "plugins");
 // Explicitly staged by build-server, not discovered by Next's filesystem tracer.
@@ -87,6 +88,9 @@ function runtime(): Runtime {
 				},
 			};
 		},
+		createHostServices({ manifest, signal, cleanup }) {
+			return createPluginHostServices({ pluginId: manifest.id, dataDir: PATHS.data, signal, cleanup });
+		},
 		subscribeEvents: subscribe,
 		onChange: communityEnabled => emit("plugins-changed", { communityEnabled }),
 		onNotification: (notification) => emit("plugin-message", notification),
@@ -102,6 +106,37 @@ function runtime(): Runtime {
 		await host.initialize({ backgroundCommunity: true });
 	});
 	global.__lhPlugins = { host, ready };
+	// Wire optional desktop quit-sync handshake over inherited Node IPC.
+	if (typeof process.send === "function") {
+		const ipcGlobal = globalThis as typeof globalThis & { __lhSyncQuitListenerAttached?: boolean };
+		if (!ipcGlobal.__lhSyncQuitListenerAttached) {
+			ipcGlobal.__lhSyncQuitListenerAttached = true;
+			process.on("message", (message: unknown) => {
+				if (!message || typeof message !== "object") return;
+				const packet = message as Record<string, unknown>;
+				if (packet.channel !== SYNC_LIFECYCLE_IPC_CHANNEL || packet.op !== "before-quit") return;
+				const timeoutMs = typeof packet.timeoutMs === "number" && Number.isFinite(packet.timeoutMs) && packet.timeoutMs > 0
+					? Math.min(packet.timeoutMs, 15_000)
+					: 5_000;
+				const controller = new AbortController();
+				const timer = setTimeout(() => controller.abort(new Error("before-quit timeout")), timeoutMs);
+				timer.unref?.();
+				void ready
+					.then(() => host.runBeforeQuit(controller.signal))
+					.catch(() => {})
+					.finally(() => {
+						clearTimeout(timer);
+						if (process.connected && typeof process.send === "function") {
+							try {
+								process.send({ channel: SYNC_LIFECYCLE_IPC_CHANNEL, op: "before-quit-done" });
+							} catch {
+								/* parent closed */
+							}
+						}
+					});
+			});
+		}
+	}
 	return global.__lhPlugins;
 }
 

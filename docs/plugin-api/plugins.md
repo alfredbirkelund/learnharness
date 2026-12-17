@@ -16,22 +16,28 @@
 - [PluginFrontendContext](#pluginfrontendcontext)
 - [PluginFrontendModule](#pluginfrontendmodule)
 - [PluginGraphFileData](#plugingraphfiledata)
+- [PluginHostServices](#pluginhostservices)
 - [PluginInference](#plugininference)
 - [PluginInferenceOptions](#plugininferenceoptions)
 - [PluginInferenceRequest](#plugininferencerequest)
 - [PluginInfo](#plugininfo)
 - [PluginInstructions](#plugininstructions)
 - [PluginLearningData](#pluginlearningdata)
+- [PluginLifecycleContext](#pluginlifecyclecontext)
 - [PluginManifest](#pluginmanifest)
 - [PluginNotification](#pluginnotification)
 - [PluginPageActionContext](#pluginpageactioncontext)
 - [PluginRegisteredSidePanel](#pluginregisteredsidepanel)
+- [PluginReloadResult](#pluginreloadresult)
 - [PluginSelection](#pluginselection)
 - [PluginSelectionAction](#pluginselectionaction)
 - [PluginSelectionSource](#pluginselectionsource)
 - [PluginSettingsRegistration](#pluginsettingsregistration)
 - [PluginSidePanelContext](#pluginsidepanelcontext)
 - [PluginSidePanelRegistration](#pluginsidepanelregistration)
+- [PluginSyncHoldBusy](#pluginsyncholdbusy)
+- [PluginSyncHoldHandle](#pluginsyncholdhandle)
+- [PluginSyncHoldResult](#pluginsyncholdresult)
 - [PluginToolContext](#plugintoolcontext)
 - [PluginToolRenderer](#plugintoolrenderer)
 - [PluginToolRenderProps](#plugintoolrenderprops)
@@ -287,10 +293,11 @@ export interface PluginBackendContext {
         on(listener: (event: ServerEvent) => void): () => void;
         emit(topic: string, data?: unknown): void;
     };
+    readonly host?: PluginHostServices;
 }
 ```
 
-**Related types:** [PluginAgentService](plugin-agents.md#pluginagentservice), [PluginBackgroundTool](plugin-workers.md#pluginbackgroundtool), [PluginCleanup](plugins.md#plugincleanup), [PluginInference](plugins.md#plugininference), [PluginInstructions](plugins.md#plugininstructions), [PluginLearningData](plugins.md#pluginlearningdata), [PluginManifest](plugins.md#pluginmanifest), [PluginProblemTypeDefinition](plugin-problems.md#pluginproblemtypedefinition), [PluginQuestionTypeDefinition](plugin-questions.md#pluginquestiontypedefinition), [PluginToolContext](plugins.md#plugintoolcontext), [PluginTools](plugins.md#plugintools), [PluginWorkerService](plugin-workers.md#pluginworkerservice), [ServerEvent](events.md#serverevent).
+**Related types:** [PluginAgentService](plugin-agents.md#pluginagentservice), [PluginBackgroundTool](plugin-workers.md#pluginbackgroundtool), [PluginCleanup](plugins.md#plugincleanup), [PluginHostServices](plugins.md#pluginhostservices), [PluginInference](plugins.md#plugininference), [PluginInstructions](plugins.md#plugininstructions), [PluginLearningData](plugins.md#pluginlearningdata), [PluginManifest](plugins.md#pluginmanifest), [PluginProblemTypeDefinition](plugin-problems.md#pluginproblemtypedefinition), [PluginQuestionTypeDefinition](plugin-questions.md#pluginquestiontypedefinition), [PluginToolContext](plugins.md#plugintoolcontext), [PluginTools](plugins.md#plugintools), [PluginWorkerService](plugin-workers.md#pluginworkerservice), [ServerEvent](events.md#serverevent).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
@@ -312,6 +319,7 @@ export interface PluginBackendContext {
 - [events](#pluginbackendcontext-events)
 - [events.on](#pluginbackendcontext-eventson)
 - [events.emit](#pluginbackendcontext-eventsemit)
+- [host](#pluginbackendcontext-host)
 
 ### PluginBackendContext manifest
 
@@ -533,6 +541,14 @@ emit(topic: string, data?: unknown): void;
 
 **Returns:** `void`.
 
+### PluginBackendContext host
+
+Additive v1 host sync/lifecycle services. Feature-detect on hosts older than this build.
+
+```ts
+readonly host?: PluginHostServices;
+```
+
 ## PluginBackendModule
 
 Public SDK type, exported as `PluginBackendModule`. Import with `import type`; the SDK has no runtime exports.
@@ -540,14 +556,18 @@ Public SDK type, exported as `PluginBackendModule`. Import with `import type`; t
 ```ts
 export interface PluginBackendModule {
     activate(context: PluginBackendContext): void | PluginCleanup | Promise<void | PluginCleanup>;
+    beforeLoad?(context: PluginLifecycleContext): void | Promise<void>;
+    beforeQuit?(context: PluginLifecycleContext): void | Promise<void>;
 }
 ```
 
-**Related types:** [PluginBackendContext](plugins.md#pluginbackendcontext), [PluginCleanup](plugins.md#plugincleanup).
+**Related types:** [PluginBackendContext](plugins.md#pluginbackendcontext), [PluginCleanup](plugins.md#plugincleanup), [PluginLifecycleContext](plugins.md#pluginlifecyclecontext).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
 - [activate](#pluginbackendmodule-activate)
+- [beforeLoad](#pluginbackendmodule-beforeload)
+- [beforeQuit](#pluginbackendmodule-beforequit)
 
 ### PluginBackendModule activate
 
@@ -564,6 +584,34 @@ activate(context: PluginBackendContext): void | PluginCleanup | Promise<void | P
 | `context` | `PluginBackendContext` |
 
 **Returns:** `void \| PluginCleanup \| Promise<void \| PluginCleanup>`.
+
+### PluginBackendModule beforeLoad
+
+Optional pre-boot hook invoked before server startup loads data (e.g., pre-boot sync pull).
+
+```ts
+beforeLoad?(context: PluginLifecycleContext): void | Promise<void>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `context` | `PluginLifecycleContext` |
+
+**Returns:** `void \| Promise<void>`.
+
+### PluginBackendModule beforeQuit
+
+Optional bounded hook invoked during desktop app quit (e.g., best-effort sync push).
+
+```ts
+beforeQuit?(context: PluginLifecycleContext): void | Promise<void>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `context` | `PluginLifecycleContext` |
+
+**Returns:** `void \| Promise<void>`.
 
 ## PluginCleanup
 
@@ -1320,6 +1368,168 @@ Raw versioned metadata rather than a second plugin-specific schema.
 "format.json": unknown;
 ```
 
+## PluginHostServices
+
+Public SDK type, exported as `PluginHostServices`. Import with `import type`; the SDK has no runtime exports.
+
+Additive v1 host sync/lifecycle primitives exposed to backend plugins. Feature-detect on older hosts.
+
+```ts
+export interface PluginHostServices {
+    acquireHold(options: {
+        reason: string;
+        waitMs?: number;
+    }): Promise<PluginSyncHoldResult>;
+    onIdle(listener: () => void, options?: {
+        debounceMs?: number;
+    }): () => void;
+    checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
+    requestReload(options?: {
+        reason?: string;
+        changedFiles?: string[];
+    }): Promise<PluginReloadResult>;
+    getSyncSecret(key: string): Promise<string | null>;
+    setSyncSecret(key: string, value: string): Promise<void>;
+    hasSyncSecret(key: string): Promise<boolean>;
+    deleteSyncSecret(key: string): Promise<boolean>;
+}
+```
+
+**Related types:** [DataFormatCompatibilityResult](data-format.md#dataformatcompatibilityresult), [PluginReloadResult](plugins.md#pluginreloadresult), [PluginSyncHoldResult](plugins.md#pluginsyncholdresult).
+
+**Member index** (including nested object members; inherited members are defined in the linked base types):
+
+- [acquireHold](#pluginhostservices-acquirehold)
+- [onIdle](#pluginhostservices-onidle)
+- [checkDataFormat](#pluginhostservices-checkdataformat)
+- [requestReload](#pluginhostservices-requestreload)
+- [getSyncSecret](#pluginhostservices-getsyncsecret)
+- [setSyncSecret](#pluginhostservices-setsyncsecret)
+- [hasSyncSecret](#pluginhostservices-hassyncsecret)
+- [deleteSyncSecret](#pluginhostservices-deletesyncsecret)
+
+### PluginHostServices acquireHold
+
+Wait up to waitMs for active work to settle, then take an exclusive sync hold.
+
+```ts
+acquireHold(options: {
+    reason: string;
+    waitMs?: number;
+}): Promise<PluginSyncHoldResult>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `options` | `{         reason: string;         waitMs?: number;     }` |
+
+**Returns:** `Promise<PluginSyncHoldResult>`.
+
+### PluginHostServices onIdle
+
+Subscribe to debounced busy->idle work settlement edges (default 10s; never fired by hold release).
+
+```ts
+onIdle(listener: () => void, options?: {
+    debounceMs?: number;
+}): () => void;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `listener` | `() => void` |
+| `options?` | `{         debounceMs?: number;     }` |
+
+**Returns:** `() => void`.
+
+### PluginHostServices checkDataFormat
+
+Verify data-format.json and graph/format.json versions are supported by this app build.
+
+```ts
+checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `dataDir?` | `string` |
+
+**Returns:** `DataFormatCompatibilityResult`.
+
+### PluginHostServices requestReload
+
+Trigger schema-checked post-pull store reload and broadcast sync-reloaded to open windows.
+
+```ts
+requestReload(options?: {
+    reason?: string;
+    changedFiles?: string[];
+}): Promise<PluginReloadResult>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `options?` | `{         reason?: string;         changedFiles?: string[];     }` |
+
+**Returns:** `Promise<PluginReloadResult>`.
+
+### PluginHostServices getSyncSecret
+
+Read a named sync secret from Electron safeStorage (never stored inside LH_DATA_DIR).
+
+```ts
+getSyncSecret(key: string): Promise<string | null>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+
+**Returns:** `Promise<string \| null>`.
+
+### PluginHostServices setSyncSecret
+
+Store a named sync secret via Electron safeStorage (never stored inside LH_DATA_DIR).
+
+```ts
+setSyncSecret(key: string, value: string): Promise<void>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+| `value` | `string` |
+
+**Returns:** `Promise<void>`.
+
+### PluginHostServices hasSyncSecret
+
+Check whether a named sync secret is stored without reading plaintext.
+
+```ts
+hasSyncSecret(key: string): Promise<boolean>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+
+**Returns:** `Promise<boolean>`.
+
+### PluginHostServices deleteSyncSecret
+
+Remove a named sync secret from storage.
+
+```ts
+deleteSyncSecret(key: string): Promise<boolean>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+
+**Returns:** `Promise<boolean>`.
+
 ## PluginInference
 
 Public SDK type, exported as `PluginInference`. Import with `import type`; the SDK has no runtime exports.
@@ -1664,6 +1874,125 @@ readGraphFile<K extends keyof PluginGraphFileData>(name: K): PluginGraphFileData
 
 **Returns:** `PluginGraphFileData[K]`.
 
+## PluginLifecycleContext
+
+Public SDK type, exported as `PluginLifecycleContext`. Import with `import type`; the SDK has no runtime exports.
+
+Context passed to optional beforeLoad / beforeQuit plugin lifecycle hooks.
+
+```ts
+export interface PluginLifecycleContext {
+    readonly dataDir: string;
+    readonly directory: string;
+    readonly dataDirectory: string;
+    readonly signal: AbortSignal;
+    checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
+    getSyncSecret(key: string): Promise<string | null>;
+    setSyncSecret(key: string, value: string): Promise<void>;
+    hasSyncSecret(key: string): Promise<boolean>;
+    deleteSyncSecret(key: string): Promise<boolean>;
+}
+```
+
+**Related types:** [DataFormatCompatibilityResult](data-format.md#dataformatcompatibilityresult).
+
+**Member index** (including nested object members; inherited members are defined in the linked base types):
+
+- [dataDir](#pluginlifecyclecontext-datadir)
+- [directory](#pluginlifecyclecontext-directory)
+- [dataDirectory](#pluginlifecyclecontext-datadirectory)
+- [signal](#pluginlifecyclecontext-signal)
+- [checkDataFormat](#pluginlifecyclecontext-checkdataformat)
+- [getSyncSecret](#pluginlifecyclecontext-getsyncsecret)
+- [setSyncSecret](#pluginlifecyclecontext-setsyncsecret)
+- [hasSyncSecret](#pluginlifecyclecontext-hassyncsecret)
+- [deleteSyncSecret](#pluginlifecyclecontext-deletesyncsecret)
+
+### PluginLifecycleContext dataDir
+
+```ts
+readonly dataDir: string;
+```
+
+### PluginLifecycleContext directory
+
+```ts
+readonly directory: string;
+```
+
+### PluginLifecycleContext dataDirectory
+
+```ts
+readonly dataDirectory: string;
+```
+
+### PluginLifecycleContext signal
+
+```ts
+readonly signal: AbortSignal;
+```
+
+### PluginLifecycleContext checkDataFormat
+
+```ts
+checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `dataDir?` | `string` |
+
+**Returns:** `DataFormatCompatibilityResult`.
+
+### PluginLifecycleContext getSyncSecret
+
+```ts
+getSyncSecret(key: string): Promise<string | null>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+
+**Returns:** `Promise<string \| null>`.
+
+### PluginLifecycleContext setSyncSecret
+
+```ts
+setSyncSecret(key: string, value: string): Promise<void>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+| `value` | `string` |
+
+**Returns:** `Promise<void>`.
+
+### PluginLifecycleContext hasSyncSecret
+
+```ts
+hasSyncSecret(key: string): Promise<boolean>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+
+**Returns:** `Promise<boolean>`.
+
+### PluginLifecycleContext deleteSyncSecret
+
+```ts
+deleteSyncSecret(key: string): Promise<boolean>;
+```
+
+| Parameter | Type |
+| --- | --- |
+| `key` | `string` |
+
+**Returns:** `Promise<boolean>`.
+
 ## PluginManifest
 
 Public SDK type, exported as `PluginManifest`. Import with `import type`; the SDK has no runtime exports.
@@ -1947,6 +2276,42 @@ mount(container: HTMLElement, context: PluginSidePanelContext): void | PluginCle
 | `context` | `PluginSidePanelContext` |
 
 **Returns:** `void \| PluginCleanup \| Promise<void \| PluginCleanup>`.
+
+## PluginReloadResult
+
+Public SDK type, exported as `PluginReloadResult`. Import with `import type`; the SDK has no runtime exports.
+
+```ts
+export interface PluginReloadResult {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly error?: string;
+}
+```
+
+**Member index** (including nested object members; inherited members are defined in the linked base types):
+
+- [ok](#pluginreloadresult-ok)
+- [status](#pluginreloadresult-status)
+- [error](#pluginreloadresult-error)
+
+### PluginReloadResult ok
+
+```ts
+readonly ok: boolean;
+```
+
+### PluginReloadResult status
+
+```ts
+readonly status: number;
+```
+
+### PluginReloadResult error
+
+```ts
+readonly error?: string;
+```
 
 ## PluginSelection
 
@@ -2313,6 +2678,100 @@ dispose(): void;
 ```
 
 **Returns:** `void`.
+
+## PluginSyncHoldBusy
+
+Public SDK type, exported as `PluginSyncHoldBusy`. Import with `import type`; the SDK has no runtime exports.
+
+```ts
+export interface PluginSyncHoldBusy {
+    readonly ok: false;
+    readonly busy: true;
+    readonly activeWork: readonly ActiveSyncWork[];
+}
+```
+
+**Related types:** [ActiveSyncWork](sync-hold.md#activesyncwork).
+
+**Member index** (including nested object members; inherited members are defined in the linked base types):
+
+- [ok](#pluginsyncholdbusy-ok)
+- [busy](#pluginsyncholdbusy-busy)
+- [activeWork](#pluginsyncholdbusy-activework)
+
+### PluginSyncHoldBusy ok
+
+```ts
+readonly ok: false;
+```
+
+### PluginSyncHoldBusy busy
+
+```ts
+readonly busy: true;
+```
+
+### PluginSyncHoldBusy activeWork
+
+```ts
+readonly activeWork: readonly ActiveSyncWork[];
+```
+
+## PluginSyncHoldHandle
+
+Public SDK type, exported as `PluginSyncHoldHandle`. Import with `import type`; the SDK has no runtime exports.
+
+```ts
+export interface PluginSyncHoldHandle {
+    readonly ok: true;
+    readonly token: string;
+    readonly reason: string;
+    release(): void;
+}
+```
+
+**Member index** (including nested object members; inherited members are defined in the linked base types):
+
+- [ok](#pluginsyncholdhandle-ok)
+- [token](#pluginsyncholdhandle-token)
+- [reason](#pluginsyncholdhandle-reason)
+- [release](#pluginsyncholdhandle-release)
+
+### PluginSyncHoldHandle ok
+
+```ts
+readonly ok: true;
+```
+
+### PluginSyncHoldHandle token
+
+```ts
+readonly token: string;
+```
+
+### PluginSyncHoldHandle reason
+
+```ts
+readonly reason: string;
+```
+
+### PluginSyncHoldHandle release
+
+```ts
+release(): void;
+```
+
+**Returns:** `void`.
+
+## PluginSyncHoldResult
+
+Public SDK type, exported as `PluginSyncHoldResult`. Import with `import type`; the SDK has no runtime exports.
+
+```ts
+export type PluginSyncHoldResult = PluginSyncHoldHandle | PluginSyncHoldBusy;
+```
+
+**Related types:** [PluginSyncHoldBusy](plugins.md#pluginsyncholdbusy), [PluginSyncHoldHandle](plugins.md#pluginsyncholdhandle).
 
 ## PluginToolContext
 

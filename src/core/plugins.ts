@@ -11,6 +11,10 @@ export type { ChatRecord, ChatListItem } from "./contracts/chat.ts";
 export type { ModelCatalogResponse } from "./contracts/models.ts";
 export type { GraphSnapshot, GraphNode, GraphChain, SessionCheckpoint, CoverageEntry, NotesSource, Position } from "./contracts.ts";
 import type { ServerEvent } from "./events.ts";
+import type { ActiveSyncWork } from "./sync-hold.ts";
+import type { DataFormatCompatibilityResult, DataFormatVersions, IncompatibleDataFormat } from "./data-format.ts";
+export type { ActiveSyncWork } from "./sync-hold.ts";
+export type { DataFormatCompatibilityResult, DataFormatVersions, IncompatibleDataFormat } from "./data-format.ts";
 import type { PluginAgentService, PluginCallPurpose, PluginModelSpec } from "./plugin-agents.ts";
 import type { PluginBackgroundMeta, PluginBackgroundTool, PluginWorkerService } from "./plugin-workers.ts";
 export type * from "./plugin-workers.ts";
@@ -139,6 +143,54 @@ export interface PluginTools {
 	 * than replacing host tools. Honor each tool execution's cancellation signal. */
 	create(context: PluginToolContext): AgentTool<any>[];
 }
+export interface PluginSyncHoldHandle {
+	readonly ok: true;
+	readonly token: string;
+	readonly reason: string;
+	release(): void;
+}
+export interface PluginSyncHoldBusy {
+	readonly ok: false;
+	readonly busy: true;
+	readonly activeWork: readonly ActiveSyncWork[];
+}
+export type PluginSyncHoldResult = PluginSyncHoldHandle | PluginSyncHoldBusy;
+export interface PluginReloadResult {
+	readonly ok: boolean;
+	readonly status: number;
+	readonly error?: string;
+}
+/** Additive v1 host sync/lifecycle primitives exposed to backend plugins. Feature-detect on older hosts. */
+export interface PluginHostServices {
+	/** Wait up to waitMs for active work to settle, then take an exclusive sync hold. */
+	acquireHold(options: { reason: string; waitMs?: number }): Promise<PluginSyncHoldResult>;
+	/** Subscribe to debounced busy->idle work settlement edges (default 10s; never fired by hold release). */
+	onIdle(listener: () => void, options?: { debounceMs?: number }): () => void;
+	/** Verify data-format.json and graph/format.json versions are supported by this app build. */
+	checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
+	/** Trigger schema-checked post-pull store reload and broadcast sync-reloaded to open windows. */
+	requestReload(options?: { reason?: string; changedFiles?: string[] }): Promise<PluginReloadResult>;
+	/** Read a named sync secret from Electron safeStorage (never stored inside LH_DATA_DIR). */
+	getSyncSecret(key: string): Promise<string | null>;
+	/** Store a named sync secret via Electron safeStorage (never stored inside LH_DATA_DIR). */
+	setSyncSecret(key: string, value: string): Promise<void>;
+	/** Check whether a named sync secret is stored without reading plaintext. */
+	hasSyncSecret(key: string): Promise<boolean>;
+	/** Remove a named sync secret from storage. */
+	deleteSyncSecret(key: string): Promise<boolean>;
+}
+/** Context passed to optional beforeLoad / beforeQuit plugin lifecycle hooks. */
+export interface PluginLifecycleContext {
+	readonly dataDir: string;
+	readonly directory: string;
+	readonly dataDirectory: string;
+	readonly signal: AbortSignal;
+	checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
+	getSyncSecret(key: string): Promise<string | null>;
+	setSyncSecret(key: string, value: string): Promise<void>;
+	hasSyncSecret(key: string): Promise<boolean>;
+	deleteSyncSecret(key: string): Promise<boolean>;
+}
 /** Backend activation scope, once per enabled plugin per server, not per window.
  * Trusted Node code must cooperate with cancellation; no forced process isolation. */
 export interface PluginBackendContext {
@@ -196,12 +248,18 @@ export interface PluginBackendContext {
 		 * persistence, replay or acknowledgement of frontend handling is supplied. */
 		emit(topic: string, data?: unknown): void;
 	};
+	/** Additive v1 host sync/lifecycle services. Feature-detect on hosts older than this build. */
+	readonly host?: PluginHostServices;
 }
 export interface PluginBackendModule {
 	/** Initialize server-scoped registrations/resources; optionally return cleanup.
 	 * Activation failures mark this plugin as errored. Modules remain cached, so
 	 * put activation side effects here rather than at module top level. */
 	activate(context: PluginBackendContext): void | PluginCleanup | Promise<void | PluginCleanup>;
+	/** Optional pre-boot hook invoked before server startup loads data (e.g., pre-boot sync pull). */
+	beforeLoad?(context: PluginLifecycleContext): void | Promise<void>;
+	/** Optional bounded hook invoked during desktop app quit (e.g., best-effort sync push). */
+	beforeQuit?(context: PluginLifecycleContext): void | Promise<void>;
 }
 export interface PluginView {
 	id: string;

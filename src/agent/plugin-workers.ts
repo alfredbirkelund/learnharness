@@ -8,6 +8,7 @@ import type { PluginInferenceOptions } from "../core/plugins.ts";
 import type { PluginTaskError, PluginTaskOutcome, PluginTaskRecord, PluginTaskSnapshot, PluginWorkerContext, PluginWorkerDefinition, PluginWorkerService, PluginWorkerStartOptions } from "../core/plugin-workers.ts";
 import { validatePluginInferenceOptions, validatePluginSchema } from "../core/plugin-validation.ts";
 import { accumulateJobUsage, piUsageToStep } from "../core/contracts/jobs.ts";
+import { assertNotSyncHeld, beginWork } from "../core/sync-hold.ts";
 import type { PiEngine } from "./models.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
 import { runSubagent } from "./subagents/pi-run.ts";
@@ -158,12 +159,14 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 	const expired = (t: Task) => t.record.timeoutMs !== undefined && Date.now() - Date.parse(t.record.createdAt) >= t.record.timeoutMs;
 	const timeoutError: PluginTaskError = { code: "timeout", message: "Worker task timed out" };
 	const execute = async (t: Task, d: PluginWorkerDefinition) => {
+		let releaseWork: (() => void) | undefined;
 		const active = () => {
 			if (disposed || t.closed || t.poisoned || t.controller.signal.aborted || t.record.status !== "running") throw t.poisoned ?? new Error("Task is no longer running");
 			if (expired(t)) { finish(t, "failed", timeoutError); throw new Error(timeoutError.message); }
 		};
 		try {
 			if (disposed || terminal(t.record)) return;
+			releaseWork = beginWork("plugin-worker", t.record.id);
 			commit(t, { ...t.record, status: "running", activity: "starting" });
 			active();
 			const engine = await abortable(deps.engineFor(clone(t.record.model), t.record.purpose, clone(t.record.options)), t.controller.signal);
@@ -269,6 +272,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 		} finally {
 			if (t.flush) clearTimeout(t.flush); t.flush = undefined; t.partial = undefined;
 			t.closed = true; notify(t);
+			releaseWork?.();
 		}
 	};
 	const service: PluginWorkerService = {
@@ -281,7 +285,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			return () => { if (definitions.get(d.id) !== d) return; definitions.delete(d.id); for (const t of tasks.values()) if (t.record.definitionId === d.id && !terminal(t.record)) finish(t, "interrupted", { code: "interrupted", message: "Worker definition unregistered" }); };
 		},
 		start(definitionId, input) {
-			open(); id(definitionId, "worker id");
+			open(); assertNotSyncHeld(); id(definitionId, "worker id");
 			const options = acceptedOptions(input);
 			const existing = [...tasks.values()].find(t => t.record.requestId === options.requestId);
 			if (existing) {

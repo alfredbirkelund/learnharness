@@ -28,6 +28,7 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 - [contracts-jobs](contracts-jobs.md)
 - [contracts-models](contracts-models.md)
 - [contracts-plan](contracts-plan.md)
+- [data-format](data-format.md)
 - [events](events.md)
 - [native-messages](native-messages.md)
 - [phases](phases.md)
@@ -43,18 +44,23 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 - [plugins](plugins.md)
 - [question-core](question-core.md)
 - [settings](settings.md)
+- [sync-hold](sync-hold.md)
 - [view](view.md)
 
 ## Public types
 
 | Type | Module |
 | --- | --- |
+| [ActiveSyncWork](sync-hold.md#activesyncwork) | `sync-hold` |
 | [ChatListItem](contracts-chat.md#chatlistitem) | `contracts-chat` |
 | [ChatRecord](contracts-chat.md#chatrecord) | `contracts-chat` |
 | [CoverageEntry](contracts-graph.md#coverageentry) | `contracts-graph` |
+| [DataFormatCompatibilityResult](data-format.md#dataformatcompatibilityresult) | `data-format` |
+| [DataFormatVersions](data-format.md#dataformatversions) | `data-format` |
 | [GraphChain](contracts-graph.md#graphchain) | `contracts-graph` |
 | [GraphNode](contracts-graph.md#graphnode) | `contracts-graph` |
 | [GraphSnapshot](contracts-graph.md#graphsnapshot) | `contracts-graph` |
+| [IncompatibleDataFormat](data-format.md#incompatibledataformat) | `data-format` |
 | [JsonValue](plugin-questions.md#jsonvalue) | `plugin-questions` |
 | [ModelCatalogResponse](contracts-models.md#modelcatalogresponse) | `contracts-models` |
 | [NativePluginProblemDefinition](plugin-problems.md#nativepluginproblemdefinition) | `plugin-problems` |
@@ -105,6 +111,7 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 | [PluginGraphFileData](plugins.md#plugingraphfiledata) | `plugins` |
 | [PluginHighlightCodeProps](plugin-ui.md#pluginhighlightcodeprops) | `plugin-ui` |
 | [PluginHighlightCodeResult](plugin-ui.md#pluginhighlightcoderesult) | `plugin-ui` |
+| [PluginHostServices](plugins.md#pluginhostservices) | `plugins` |
 | [PluginInference](plugins.md#plugininference) | `plugins` |
 | [PluginInferenceOptions](plugins.md#plugininferenceoptions) | `plugins` |
 | [PluginInferenceRequest](plugins.md#plugininferencerequest) | `plugins` |
@@ -113,6 +120,7 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 | [PluginInstructions](plugins.md#plugininstructions) | `plugins` |
 | [PluginKnowledgePickerProps](plugin-ui.md#pluginknowledgepickerprops) | `plugin-ui` |
 | [PluginLearningData](plugins.md#pluginlearningdata) | `plugins` |
+| [PluginLifecycleContext](plugins.md#pluginlifecyclecontext) | `plugins` |
 | [PluginManifest](plugins.md#pluginmanifest) | `plugins` |
 | [PluginMarkdownProps](plugin-ui.md#pluginmarkdownprops) | `plugin-ui` |
 | [PluginMenuItem](plugin-ui.md#pluginmenuitem) | `plugin-ui` |
@@ -162,6 +170,7 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 | [PluginQuestionValidationResult](plugin-questions.md#pluginquestionvalidationresult) | `plugin-questions` |
 | [PluginQuestionVariant](plugin-questions.md#pluginquestionvariant) | `plugin-questions` |
 | [PluginRegisteredSidePanel](plugins.md#pluginregisteredsidepanel) | `plugins` |
+| [PluginReloadResult](plugins.md#pluginreloadresult) | `plugins` |
 | [PluginSelection](plugins.md#pluginselection) | `plugins` |
 | [PluginSelectionAction](plugins.md#pluginselectionaction) | `plugins` |
 | [PluginSelectionSource](plugins.md#pluginselectionsource) | `plugins` |
@@ -188,6 +197,9 @@ The SDK is **type-only**. Call the contexts supplied by LearnHarness, not runtim
 | [PluginSubmissionTarget](plugin-submissions.md#pluginsubmissiontarget) | `plugin-submissions` |
 | [PluginSurfaceProps](plugin-ui.md#pluginsurfaceprops) | `plugin-ui` |
 | [PluginSurfaceTarget](plugin-ui.md#pluginsurfacetarget) | `plugin-ui` |
+| [PluginSyncHoldBusy](plugins.md#pluginsyncholdbusy) | `plugins` |
+| [PluginSyncHoldHandle](plugins.md#pluginsyncholdhandle) | `plugins` |
+| [PluginSyncHoldResult](plugins.md#pluginsyncholdresult) | `plugins` |
 | [PluginTaskError](plugin-workers.md#plugintaskerror) | `plugin-workers` |
 | [PluginTaskOutcome](plugin-workers.md#plugintaskoutcome) | `plugin-workers` |
 | [PluginTaskRecord](plugin-workers.md#plugintaskrecord) | `plugin-workers` |
@@ -249,6 +261,7 @@ These are reachable through public data, event, inheritance or helper-type relat
 - [PlanEdge](contracts-plan.md#planedge) — `contracts-plan`
 - [PlanNode](contracts-plan.md#plannode) — `contracts-plan`
 - [PlanTree](contracts-plan.md#plantree) — `contracts-plan`
+- [DataFormatArea](data-format.md#dataformatarea) — `data-format`
 - [ServerEvent](events.md#serverevent) — `events`
 - [ServerEvents](events.md#serverevents) — `events`
 - [ServerEventType](events.md#servereventtype) — `events`
@@ -280,6 +293,7 @@ These are reachable through public data, event, inheritance or helper-type relat
 - [MODEL_SLOTS](settings.md#model_slots) — `settings`
 - [ModelSlot](settings.md#modelslot) — `settings`
 - [ModelSlotName](settings.md#modelslotname) — `settings`
+- [SyncWorkKind](sync-hold.md#syncworkkind) — `sync-hold`
 - [LhViewMessage](view.md#lhviewmessage) — `view`
 - [LhViewPart](view.md#lhviewpart) — `view`
 
@@ -287,4 +301,4 @@ These are reachable through public data, event, inheritance or helper-type relat
 
 Standard JavaScript/DOM types (`Promise`, `AbortSignal`, `File`, `HTMLElement`, and utility types) use their standard contracts. Pi model/messages/tools and TypeBox schemas use the exact peer versions declared by the bundled SDK's `package.json`. Supply those peers when typechecking; they are development types, not permission to import private LearnHarness runtime modules.
 
-Coverage: **171 public types**, **57 supporting declarations**, **1047 declared member signatures/variants**. Generation contains no build timestamps or absolute source paths.
+Coverage: **181 public types**, **59 supporting declarations**, **1100 declared member signatures/variants**. Generation contains no build timestamps or absolute source paths.

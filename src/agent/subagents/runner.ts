@@ -22,6 +22,7 @@ import {
 	type VisualToolInput,
 } from "../../core/contracts.ts";
 import { isJobLive, registerJobAbort, unregisterJobAbort } from "./aborts.ts";
+import { beginWork, isSyncHeld } from "../../core/sync-hold.ts";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -195,6 +196,21 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 	};
 
 	async function runJob(jobId: string, input?: JobToolInput): Promise<void> {
+		if (isSyncHeld()) return;
+		let releaseWork: (() => void) | undefined;
+		try {
+			releaseWork = beginWork("job", jobId);
+		} catch {
+			return;
+		}
+		try {
+			await runJobUnderWorkLease(jobId, input);
+		} finally {
+			releaseWork();
+		}
+	}
+
+	async function runJobUnderWorkLease(jobId: string, input?: JobToolInput): Promise<void> {
 		const job = jobStore.getJob(jobId);
 		if (!job) {
 			console.error(`[job ${jobId}] not found — nothing to run`);

@@ -28,6 +28,7 @@ import type {
 import { getGraph, mergeFindings, type DerivedGraph, type EmissionStats, type GraphDeps } from "../../core/graph.ts";
 import type { GraphStore } from "../../core/ports.ts";
 import { emit } from "../../core/events.ts";
+import { assertNotSyncHeld, beginWork, isSyncHeld, isSyncHoldError } from "../../core/sync-hold.ts";
 import { settleGraphLayout } from "../../core/layout-settle.ts";
 import { batchRuns, coverageOf, messageViewLines } from "../../core/coverage.ts";
 import { failedOutputCallIds, type LhMessage } from "../../core/native-messages.ts";
@@ -1218,6 +1219,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		body: (jobKey: string) => Promise<EmissionStats>,
 	): Promise<EmissionStats> {
 		const jobKey = source.part ? `${source.id}#${source.part.i}` : source.id;
+		const releaseWork = beginWork("extraction", jobKey);
 		const t0 = performance.now();
 		try {
 			const stats = await body(jobKey);
@@ -1227,7 +1229,11 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			persistRunUsage(jobKey, Math.round(performance.now() - t0), undefined);
 			throw err;
 		} finally {
-			finishExtraction(jobKey);
+			try {
+				finishExtraction(jobKey);
+			} finally {
+				releaseWork();
+			}
 		}
 	}
 
@@ -1366,6 +1372,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	}
 
 	async function startExtraction(chatId: string): Promise<StartChatExtractionResult> {
+		assertNotSyncHeld();
 		if (inFlight.has(chatId)) return { status: "already_running" };
 		inFlight.add(chatId);
 		const t0 = performance.now();
@@ -1421,7 +1428,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			return { status: "started", done };
 		} catch (err) {
 			if (preparing?.controller.signal.aborted) return { status: "cancelled" };
-			if (!(err instanceof ModelsNotConfiguredError) && !(err instanceof ProviderKeyMissingError)) {
+			if (!(err instanceof ModelsNotConfiguredError) && !(err instanceof ProviderKeyMissingError) && !isSyncHoldError(err)) {
 				if (chatStore.getChat(chatId)) {
 					setExtractionError(chatId, formatExtractionError(err));
 				}
@@ -1632,6 +1639,9 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	/** Every explicit import processes the whole file. Identity, source digest,
 	 * auditor and usage history remain source-scoped; this is not exactly-once. */
 	async function importNotes(input: NotesImportInput, onAdmitted?: () => void): Promise<EmissionStats> {
+		if (isSyncHeld()) {
+			throw new NotesImportError("busy", { nodes: 0, chains: 0 }, "Sync is in progress. Try importing again in a moment.");
+		}
 		const id = `src_${crypto.createHash("sha256").update(input.filePath).digest("hex").slice(0, 12)}`;
 		// Acquire BEFORE placement and source upsert: overlapping contents must not alter metadata.
 		if (inFlight.has(id)) throw new NotesImportError("busy", { nodes: 0, chains: 0 }, "This file is already being imported. Try again when it finishes.");

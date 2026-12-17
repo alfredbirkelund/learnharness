@@ -88,6 +88,15 @@ declare global {
 			openSubscriptionBrowser?: (action: string) => Promise<void>;
 			chatgpt?: ChatGPTControlBridge;
 			subscriptions?: NativeSubscriptionControlBridge;
+			sync?: {
+				status: () => Promise<Record<string, unknown>>;
+				setToken: (key: string, value: string) => Promise<{ ok: boolean }>;
+				hasToken: (key: string) => Promise<{ ok: boolean; has: boolean }>;
+				clearToken: (key: string) => Promise<{ ok: boolean; deleted: boolean }>;
+				triggerReload: (options?: { reason?: string; changedFiles?: string[] }) => Promise<{ ok: boolean; status: number; error?: string }>;
+				openExternalAuth: (targetUrl: string) => Promise<{ ok: boolean }>;
+				onReloaded: (cb: (info: { timestamp: string; reason?: string; changedFiles?: string[] }) => void) => () => void;
+			};
 			/** Optional minimum viewport width in CSS pixels; no argument keeps the sidebar behavior. */
 			expandWindow: (minimumCssWidth?: number) => void;
 			/** Native chrome follows the active theme (theme wave): main sets

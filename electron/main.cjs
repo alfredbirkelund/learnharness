@@ -32,6 +32,8 @@ const { createChatGPT, fileStore } = require("./chatgpt.cjs");
 const { attachChatGPTChild, trustedSender, chatGPTControl } = require("./chatgpt-ipc.cjs");
 const { createSubscriptions, loadSubscriptionSDK } = require("./subscriptions.cjs");
 const { attachSubscriptionChild, subscriptionControl } = require("./subscription-ipc.cjs");
+const { createSyncSecretsStore, attachSyncSecretsChild, registerSyncSecretsIPC } = require("./sync-secrets.cjs");
+const { createSyncLifecycle } = require("./sync-lifecycle.cjs");
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
 const { repointDesktopEntries } = require("./desktop-entry.cjs");
 const { registerUIPreferences } = require("./ui-preferences.cjs");
@@ -156,6 +158,10 @@ let chatgpt = null;
 let chatgptChild = null;
 let subscriptions = null;
 let subscriptionChild = null;
+let syncSecrets = null;
+let syncSecretsChild = null;
+let syncLifecycle = null;
+let syncLifecycleChild = null;
 // Per-launch request capability, never OAuth tokens and never renderer state.
 let desktopAPISecret = null;
 let reopenWindow = null;
@@ -246,6 +252,16 @@ function startServer(port) {
 		serverProcess = child;
 		chatgptChild = attachChatGPTChild(child, chatgpt);
 		subscriptionChild = attachSubscriptionChild(child, subscriptions);
+		if (syncSecrets) syncSecretsChild = attachSyncSecretsChild(child, syncSecrets);
+		if (syncLifecycle) {
+			syncLifecycleChild = syncLifecycle.attachChild(child, {
+				onReloaded: (info) => {
+					for (const win of BrowserWindow.getAllWindows()) {
+						try { win.webContents.send("lh:sync:reloaded", info); } catch { /* closing */ }
+					}
+				},
+			});
+		}
 		const fwd = (buf) => buf.toString().trimEnd().split("\n").forEach((l) => l && log(`server: ${l}`));
 		child.stdout.on("data", fwd);
 		child.stderr.on("data", fwd);
@@ -256,6 +272,10 @@ function startServer(port) {
 			chatgptChild = null;
 			subscriptionChild?.dispose();
 			subscriptionChild = null;
+			syncSecretsChild?.dispose();
+			syncSecretsChild = null;
+			syncLifecycleChild?.dispose();
+			syncLifecycleChild = null;
 			chatgpt?.close();
 			subscriptions?.close();
 		});
@@ -694,7 +714,17 @@ async function main() {
 	});
 
 	// The child must not outlive us — cover every quit path.
-	app.on("before-quit", killServer);
+	app.on("before-quit", (event) => {
+		if (syncLifecycle && serverProcess?.connected) {
+			syncLifecycle.handleBeforeQuit(event, {
+				timeoutMs: 5000,
+				killServer,
+				quit: () => app.quit(),
+			});
+			return;
+		}
+		killServer();
+	});
 	process.on("exit", killServer);
 	process.on("SIGHUP", killServer);
 
@@ -706,6 +736,19 @@ async function main() {
 		devUrl: process.env.LH_DEV_URL, env: process.env,
 		packagedDataDir: DATA_DIR(), repoRoot: path.join(__dirname, ".."),
 	});
+	syncSecrets = createSyncSecretsStore({
+		file: path.join(app.getPath("userData"), "sync-secrets.json"),
+	});
+	syncLifecycle = createSyncLifecycle({
+		dataDir,
+		secrets: syncSecrets,
+		log,
+		preBootTimeoutMs: 8000,
+		quitTimeoutMs: 5000,
+	});
+	if (!process.env.LH_DEV_URL) {
+		await syncLifecycle.runPreBootPull({ dataDir: DATA_DIR(), timeoutMs: 8000 });
+	}
 	appearance = readAppearance(dataDir);
 	nativeTheme.themeSource = themeSourceFor(appearance.mode);
 
@@ -766,6 +809,46 @@ async function main() {
 	}
 
 	registerUIPreferences({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, profile: app.getPath("userData") });
+	registerSyncSecretsIPC({
+		ipcMain,
+		BrowserWindow,
+		trustedAppWindows,
+		origin: new URL(url).origin,
+		store: syncSecrets,
+		trustedSender,
+	});
+	ipcMain.handle("lh:sync:status", (event) => {
+		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) {
+			throw new Error("Untrusted desktop sync request.");
+		}
+		return {
+			available: syncSecrets?.isAvailable() ?? false,
+			...(syncLifecycle?.status() ?? {}),
+		};
+	});
+	ipcMain.handle("lh:sync:trigger-reload", async (event, options) => {
+		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) {
+			throw new Error("Untrusted desktop sync request.");
+		}
+		return syncLifecycle.reloadAfterPull({
+			dataDir,
+			serverUrl: url,
+			desktopAPISecret,
+			windows: BrowserWindow.getAllWindows(),
+			reason: typeof options?.reason === "string" ? options.reason : "manual-reload",
+			changedFiles: Array.isArray(options?.changedFiles) ? options.changedFiles.filter((f) => typeof f === "string") : undefined,
+		});
+	});
+	ipcMain.handle("lh:sync:open-external-auth", async (event, targetUrl) => {
+		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) {
+			throw new Error("Untrusted desktop sync request.");
+		}
+		if (typeof targetUrl !== "string") throw new Error("Invalid auth URL.");
+		const parsed = new URL(targetUrl);
+		if (parsed.protocol !== "https:") throw new Error("Sync auth URL must use https.");
+		openExternalLink(parsed.toString());
+		return { ok: true };
+	});
 
 	// Renderer controls contain no token/URL/code operation. The separate server
 	// child is the only recipient of credential leases over inherited IPC.
