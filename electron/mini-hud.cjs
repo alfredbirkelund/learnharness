@@ -66,19 +66,21 @@ function sanitizeHudState(raw, previous = defaultHudState()) {
 	const providers = new Set(["gemini", "openai"]);
 
 	let demoReady = previous.demoReady;
-	if (raw.demoReady === null) {
-		demoReady = null;
-	} else if (raw.demoReady && typeof raw.demoReady === "object" && !Array.isArray(raw.demoReady)) {
-		const jobId = boundedString(raw.demoReady.jobId, 128);
-		const title = boundedString(raw.demoReady.title, 160);
-		const kind = raw.demoReady.kind === "visual" ? "visual" : "demo";
-		if (jobId && title) {
-			demoReady = {
-				jobId,
-				kind,
-				title,
-				at: typeof raw.demoReady.at === "number" && Number.isFinite(raw.demoReady.at) ? raw.demoReady.at : Date.now(),
-			};
+	if (Object.prototype.hasOwnProperty.call(raw, "demoReady")) {
+		if (raw.demoReady === null) {
+			demoReady = null;
+		} else if (raw.demoReady && typeof raw.demoReady === "object" && !Array.isArray(raw.demoReady)) {
+			const jobId = boundedString(raw.demoReady.jobId, 128);
+			const title = boundedString(raw.demoReady.title, 160);
+			const kind = raw.demoReady.kind === "visual" ? "visual" : "demo";
+			if (jobId && title) {
+				demoReady = {
+					jobId,
+					kind,
+					title,
+					at: typeof raw.demoReady.at === "number" && Number.isFinite(raw.demoReady.at) ? raw.demoReady.at : Date.now(),
+				};
+			}
 		}
 	}
 
@@ -194,6 +196,9 @@ function createMiniHudController({
 			backgroundColor: getBackgroundColor(),
 		});
 		const win = new BrowserWindow(opts);
+		win.on("page-title-updated", (event) => {
+			event.preventDefault();
+		});
 		hudWindow = win;
 		trustedAppWindows?.add(win);
 

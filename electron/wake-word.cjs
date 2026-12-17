@@ -233,8 +233,17 @@ function createWakeWordController({
 		});
 
 		proc.on("error", (err) => {
-			lastError = err instanceof Error ? err.message : String(err);
-			terminate(current, "Wake-word worker failed");
+			const errMsg = err instanceof Error ? err.message : String(err);
+			if (!current.stopping) {
+				clearHealthyTimer();
+				if (worker === current) {
+					worker = null;
+					running = false;
+					workerMode = "idle";
+					lastError = errMsg;
+				}
+				terminate(current, errMsg);
+			}
 		});
 
 		proc.once("close", () => {
@@ -285,7 +294,16 @@ function createWakeWordController({
 			const timer = setTimeout(() => {
 				current.pending.delete(id);
 				const errMsg = `Wake-word worker timed out on ${payload.type}`;
-				terminate(current, errMsg);
+				if (!current.stopping) {
+					clearHealthyTimer();
+					if (worker === current) {
+						worker = null;
+						running = false;
+						workerMode = "idle";
+						lastError = errMsg;
+					}
+					terminate(current, errMsg);
+				}
 				reject(new Error(errMsg));
 			}, timeoutMs);
 			timer.unref?.();
@@ -390,6 +408,10 @@ function createWakeWordController({
 			...(testFixturePhrase ? { testFixturePhrase } : {}),
 		});
 
+		if (current.stopping || worker !== current) {
+			return status();
+		}
+
 		sherpaAvailable = Boolean(reply.sherpaAvailable);
 		workerMode = typeof reply.mode === "string" ? reply.mode : "idle";
 		if (reply.ok) {
@@ -484,13 +506,14 @@ function createWakeWordController({
 	}
 
 	async function setPhrase(nextPhrase) {
-		wakePhrase = sanitizeWakePhrase(nextPhrase);
+		const sanitized = sanitizeWakePhrase(nextPhrase);
 		if (worker && !worker.stopping && running) {
-			const reply = await callWorker(worker, { type: "set-phrase", wakePhrase });
+			const reply = await callWorker(worker, { type: "set-phrase", wakePhrase: sanitized });
 			if (!reply.ok) {
 				throw new Error(typeof reply.error === "string" ? reply.error : "Failed to update wake phrase.");
 			}
 		}
+		wakePhrase = sanitized;
 		return status();
 	}
 

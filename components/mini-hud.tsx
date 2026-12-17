@@ -153,15 +153,17 @@ export function MiniHudView() {
 		if (hud.chatId && data.chatId && data.chatId !== hud.chatId) return;
 		if (payload.topic === "demo-ready" && data.jobId && data.title) {
 			seenDoneJobIdsRef.current.add(data.jobId);
+			const demoReady: NonNullable<MiniHudState["demoReady"]> = {
+				jobId: data.jobId,
+				kind: data.kind === "visual" ? "visual" : "demo",
+				title: data.title,
+				at: data.at ?? Date.now(),
+			};
 			setHud((prev) => ({
 				...prev,
-				demoReady: {
-					jobId: data.jobId!,
-					kind: data.kind === "visual" ? "visual" : "demo",
-					title: data.title!,
-					at: data.at ?? Date.now(),
-				},
+				demoReady,
 			}));
+			void window.lh?.miniHud?.syncState({ demoReady }).catch(() => {});
 		} else if (payload.topic === "hud-cue" && typeof data.cue === "string" && data.cue.trim()) {
 			setHud((prev) => ({ ...prev, latestCue: data.cue!.trim(), updatedAt: Date.now() }));
 		}
@@ -177,15 +179,17 @@ export function MiniHudView() {
 				if (!list) return;
 				const newlyFinished = findNewlyFinishedVisualJob(list, seenDoneJobIdsRef.current);
 				if (!newlyFinished) return;
+				const demoReady: NonNullable<MiniHudState["demoReady"]> = {
+					jobId: newlyFinished.jobId,
+					kind: newlyFinished.kind,
+					title: newlyFinished.title,
+					at: Date.now(),
+				};
 				setHud((prev) => ({
 					...prev,
-					demoReady: {
-						jobId: newlyFinished.jobId,
-						kind: newlyFinished.kind,
-						title: newlyFinished.title,
-						at: Date.now(),
-					},
+					demoReady,
 				}));
+				void window.lh?.miniHud?.syncState({ demoReady }).catch(() => {});
 			})
 			.catch(() => {});
 	});
@@ -290,13 +294,31 @@ export function MiniHudView() {
 							<SparklesIcon className="size-3 shrink-0" aria-hidden="true" />
 							<span className="truncate">{hud.demoReady.title}</span>
 						</span>
-						<button
-							type="button"
-							onClick={() => sendAction({ type: "open-demo", jobId: hud.demoReady?.jobId })}
-							className="shrink-0 rounded border border-success/50 bg-success/20 px-1.5 py-0.5 text-[10px] font-medium text-success hover:bg-success/30"
-						>
-							Open
-						</button>
+						<div className="flex shrink-0 items-center gap-1">
+							<button
+								type="button"
+								onClick={() => {
+									const jobId = hud.demoReady?.jobId;
+									setHud((prev) => ({ ...prev, demoReady: null }));
+									void window.lh?.miniHud?.syncState({ demoReady: null }).catch(() => {});
+									sendAction({ type: "open-demo", jobId });
+								}}
+								className="shrink-0 rounded border border-success/50 bg-success/20 px-1.5 py-0.5 text-[10px] font-medium text-success hover:bg-success/30"
+							>
+								Open
+							</button>
+							<button
+								type="button"
+								aria-label="Dismiss demo notification"
+								onClick={() => {
+									setHud((prev) => ({ ...prev, demoReady: null }));
+									void window.lh?.miniHud?.syncState({ demoReady: null }).catch(() => {});
+								}}
+								className="inline-flex size-4 shrink-0 items-center justify-center rounded text-success/80 hover:bg-success/20 hover:text-success"
+							>
+								<XIcon className="size-2.5" aria-hidden="true" />
+							</button>
+						</div>
 					</div>
 				)}
 

@@ -22,6 +22,7 @@ import {
 import { emit, subscribe } from "../src/core/events.ts";
 import { handleLiveVoiceBridge, mintLiveVoiceToken } from "../src/server/live-voice.ts";
 import * as tokenRoute from "../app/api/live-voice/token/route.ts";
+import { metadata as miniHudPageMetadata } from "../app/mini-hud/page.tsx";
 import { findNewlyFinishedVisualJob, parseJobsPayload } from "../components/mini-hud.tsx";
 
 describe("PcmRingBuffer (exact 2s pre-roll wraparound)", () => {
@@ -563,22 +564,59 @@ describe("Live Voice server token minting & canonical bridge", () => {
 			assert.equal(gemOk.provider, "gemini");
 		}
 
-		// Successful OpenAI Realtime ephemeral client secret mint
-		const oaiOk = await mintLiveVoiceToken(
+		// Successful OpenAI Realtime GA (`gpt-realtime`) ephemeral client secret mint
+		const oaiGaOk = await mintLiveVoiceToken(
 			{ provider: "openai", voice: "alloy" },
 			{
 				getKey: () => "oai-test-key",
 				fetchImpl: (async (url, init) => {
-					assert.equal(String(url), "https://api.openai.com/v1/realtime/sessions");
-					assert.equal((init?.headers as Record<string, string>).Authorization, "Bearer oai-test-key");
-					return Response.json({ client_secret: { value: "ek_test_secret_456", expires_at: 1797530400 } });
+					assert.equal(String(url), "https://api.openai.com/v1/realtime/client_secrets");
+					const headers = init?.headers as Record<string, string>;
+					assert.equal(headers.Authorization, "Bearer oai-test-key");
+					assert.equal("OpenAI-Beta" in headers, false, "GA client_secrets must not send OpenAI-Beta header");
+					assert.deepEqual(JSON.parse(String(init?.body)), {
+						session: {
+							type: "realtime",
+							model: "gpt-realtime",
+							audio: { output: { voice: "alloy" } },
+						},
+					});
+					return Response.json({ value: "ek_ga_secret_456", expires_at: 1797530400 });
 				}) as typeof fetch,
 			},
 		);
-		assert.equal(oaiOk.ok, true);
-		if (oaiOk.ok) {
-			assert.equal(oaiOk.token, "ek_test_secret_456");
-			assert.equal(oaiOk.voice, "alloy");
+		assert.equal(oaiGaOk.ok, true);
+		if (oaiGaOk.ok) {
+			assert.equal(oaiGaOk.token, "ek_ga_secret_456");
+			assert.equal(oaiGaOk.expiresAt, 1797530400);
+			assert.equal(oaiGaOk.model, "gpt-realtime");
+			assert.equal(oaiGaOk.voice, "alloy");
+		}
+
+		// Legacy OpenAI Realtime preview model uses /v1/realtime/sessions + OpenAI-Beta: realtime=v1
+		const oaiLegacyOk = await mintLiveVoiceToken(
+			{ provider: "openai", model: "gpt-4o-realtime-preview-2024-12-17", voice: "verse" },
+			{
+				getKey: () => "oai-legacy-key",
+				fetchImpl: (async (url, init) => {
+					assert.equal(String(url), "https://api.openai.com/v1/realtime/sessions");
+					const headers = init?.headers as Record<string, string>;
+					assert.equal(headers.Authorization, "Bearer oai-legacy-key");
+					assert.equal(headers["OpenAI-Beta"], "realtime=v1");
+					assert.deepEqual(JSON.parse(String(init?.body)), {
+						model: "gpt-4o-realtime-preview-2024-12-17",
+						voice: "verse",
+					});
+					return Response.json({ client_secret: { value: "ek_legacy_secret_789", expires_at: 1797530999 } });
+				}) as typeof fetch,
+			},
+		);
+		assert.equal(oaiLegacyOk.ok, true);
+		if (oaiLegacyOk.ok) {
+			assert.equal(oaiLegacyOk.token, "ek_legacy_secret_789");
+			assert.equal(oaiLegacyOk.expiresAt, 1797530999);
+			assert.equal(oaiLegacyOk.model, "gpt-4o-realtime-preview-2024-12-17");
+			assert.equal(oaiLegacyOk.voice, "verse");
 		}
 	});
 
@@ -898,5 +936,8 @@ describe("Mini-HUD /api/jobs payload parsing & seen-job dedup", () => {
 		const firstHit = findNewlyFinishedVisualJob(afterDone, seen);
 		assert.deepEqual(firstHit, { jobId: "job_run", kind: "demo", title: "Building Demo" });
 		assert.equal(findNewlyFinishedVisualJob(afterDone, seen), null);
+
+		// /mini-hud route exports explicit LearnHarness Mini-HUD metadata title for Hyprland/OS window rules
+		assert.equal(miniHudPageMetadata.title, "LearnHarness Mini-HUD");
 	});
 });

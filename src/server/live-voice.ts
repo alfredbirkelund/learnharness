@@ -42,6 +42,10 @@ const DEFAULT_OPENAI_VOICE = "verse";
 const MAX_FRAME_BASE64_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
 const DEFAULT_TURN_SETTLE_TIMEOUT_MS = 90_000;
 
+export function isGaRealtimeModel(model: string): boolean {
+	return /^gpt-realtime(?:$|-)/i.test(model.trim());
+}
+
 function scrubSecret(text: string, secret: string): string {
 	if (!secret) return text;
 	return text.split(secret).join("[redacted]");
@@ -100,14 +104,23 @@ export async function mintLiveVoiceToken(
 		}
 		const model = typeof req.model === "string" && req.model.trim() ? req.model.trim().slice(0, 128) : DEFAULT_OPENAI_REALTIME_MODEL;
 		const voice = typeof req.voice === "string" && req.voice.trim() ? req.voice.trim().slice(0, 64) : DEFAULT_OPENAI_VOICE;
+		const isGa = isGaRealtimeModel(model);
+		const endpoint = isGa
+			? "https://api.openai.com/v1/realtime/client_secrets"
+			: "https://api.openai.com/v1/realtime/sessions";
+		const headers: Record<string, string> = {
+			Authorization: `Bearer ${key}`,
+			"Content-Type": "application/json",
+			...(isGa ? {} : { "OpenAI-Beta": "realtime=v1" }),
+		};
+		const body = isGa
+			? { session: { type: "realtime", model, audio: { output: { voice } } } }
+			: { model, voice };
 		try {
-			const res = await doFetch("https://api.openai.com/v1/realtime/sessions", {
+			const res = await doFetch(endpoint, {
 				method: "POST",
-				headers: {
-					Authorization: `Bearer ${key}`,
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify({ model, voice }),
+				headers,
+				body: JSON.stringify(body),
 			});
 			if (!res.ok) {
 				const detail = scrubSecret((await res.text()).slice(0, 200), key);
@@ -124,8 +137,17 @@ export async function mintLiveVoiceToken(
 					message: `OpenAI Realtime session mint failed (${res.status}): ${detail || "upstream error"}`,
 				};
 			}
-			const data = (await res.json()) as { client_secret?: { value?: string; expires_at?: number } };
-			const token = data?.client_secret?.value;
+			const data = (await res.json()) as {
+				value?: string;
+				expires_at?: number;
+				client_secret?: { value?: string; expires_at?: number };
+			};
+			const token = isGa
+				? (data?.value ?? data?.client_secret?.value)
+				: (data?.client_secret?.value ?? data?.value);
+			const expiresAt = isGa
+				? (data?.expires_at ?? data?.client_secret?.expires_at ?? null)
+				: (data?.client_secret?.expires_at ?? data?.expires_at ?? null);
 			if (typeof token !== "string" || !token) {
 				return { ok: false, status: 502, message: "OpenAI Realtime session response contained no client_secret." };
 			}
@@ -134,7 +156,7 @@ export async function mintLiveVoiceToken(
 				status: 200,
 				provider: "openai",
 				token,
-				expiresAt: data.client_secret?.expires_at ?? null,
+				expiresAt,
 				model,
 				voice,
 			};

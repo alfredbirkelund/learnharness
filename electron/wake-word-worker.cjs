@@ -413,7 +413,7 @@ function initSherpaSpotter(modelDir, wakePhrase, score, threshold, extraModulePa
 	activeMode = "sherpa-kws";
 	activeDisplayName = tokenized.displayName;
 	testDetector = null;
-	return { mode: activeMode, keywordsLine: tokenized.keywordsLine };
+	return { mode: activeMode, keywordsLine: tokenized.keywordsLine, displayName: tokenized.displayName };
 }
 
 function handleInit(message) {
@@ -470,17 +470,22 @@ function handleInit(message) {
 function handleSetPhrase(message) {
 	const nextPhrase = typeof message.wakePhrase === "string" && message.wakePhrase.trim() ? message.wakePhrase.trim() : "";
 	if (!nextPhrase) throw new Error("Wake phrase must be non-empty.");
-	activePhrase = nextPhrase;
-	activeDisplayName = activePhrase.replace(/\s+/g, "_");
+	const nextDisplayName = nextPhrase.replace(/\s+/g, "_");
 
 	if (activeMode === "sherpa-kws" && activeModelDir) {
-		const res = initSherpaSpotter(activeModelDir, activePhrase, activeScore, activeThreshold);
+		const res = initSherpaSpotter(activeModelDir, nextPhrase, activeScore, activeThreshold);
+		activePhrase = nextPhrase;
+		activeDisplayName = res?.displayName ?? nextDisplayName;
 		return { ok: true, mode: activeMode, wakePhrase: activePhrase, keywordsLine: res?.keywordsLine };
 	}
 	if (activeMode === "test-fixture" && process.env.LH_WAKE_WORD_TEST_MODE === "1") {
-		testDetector = createTestFixtureDetector(activePhrase);
+		testDetector = createTestFixtureDetector(nextPhrase);
+		activePhrase = nextPhrase;
+		activeDisplayName = nextDisplayName;
 		return { ok: true, mode: activeMode, wakePhrase: activePhrase, testFrequencies: testDetector.freqs };
 	}
+	activePhrase = nextPhrase;
+	activeDisplayName = nextDisplayName;
 	return { ok: true, mode: activeMode, wakePhrase: activePhrase };
 }
 

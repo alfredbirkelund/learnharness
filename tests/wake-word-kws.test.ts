@@ -272,7 +272,9 @@ describe("offline wake-word child process (sherpa-onnx isolation + WAV smoke)", 
 		class FakeProc extends EventEmitter {
 			kills: string[] = [];
 			holdAudio = false;
+			holdInit = false;
 			hangNext = false;
+			rejectSetPhrase = false;
 			sent: Array<Record<string, unknown>> = [];
 			send(msg: Record<string, unknown>, cb?: (err: Error | null) => void) {
 				this.sent.push(msg);
@@ -280,8 +282,17 @@ describe("offline wake-word child process (sherpa-onnx isolation + WAV smoke)", 
 				if (this.hangNext) return;
 				if (msg.type === "init") {
 					sentInits.push(msg);
+					if (this.holdInit) return;
 					queueMicrotask(() => {
 						this.emit("message", { id: msg.id, ok: true, sherpaAvailable: true, mode: "sherpa-kws" });
+					});
+				} else if (msg.type === "set-phrase") {
+					queueMicrotask(() => {
+						if (this.rejectSetPhrase) {
+							this.emit("message", { id: msg.id, ok: false, error: "zero BPE tokens" });
+						} else {
+							this.emit("message", { id: msg.id, ok: true, wakePhrase: msg.wakePhrase });
+						}
 					});
 				} else if (msg.type === "audio" && !this.holdAudio) {
 					queueMicrotask(() => {
@@ -362,14 +373,57 @@ describe("offline wake-word child process (sherpa-onnx isolation + WAV smoke)", 
 		assert.equal(controller.status().running, false);
 		assert.match(String(controller.status().error), /repeated crashes/i);
 
-		// 4. callWorker timeout immediately SIGKILLs wedged worker
+		// 4. Failed setPhrase (worker rejects) MUST NOT overwrite status().wakePhrase!
 		await controller.start({ wakePhrase: "Socrates" });
-		const wedged = spawnedProcs.at(-1)!;
-		wedged.hangNext = true;
-		await assert.rejects(() => controller.setPhrase("Atlas"), /timed out/i);
-		assert.ok(wedged.kills.includes("SIGKILL"), "timed-out worker must be killed with SIGKILL");
+		const rejectProc = spawnedProcs.at(-1)!;
+		rejectProc.rejectSetPhrase = true;
+		await assert.rejects(() => controller.setPhrase("ZZZ"), /zero BPE tokens/i);
+		assert.equal(controller.status().wakePhrase, "Socrates", "failed setPhrase must preserve previous wakePhrase");
+		rejectProc.rejectSetPhrase = false;
 
-		// 5. killImmediate synchronously sends SIGKILL
+		// 5. callWorker timeout immediately SIGKILLs wedged worker, clears running/mode, sets error, and keeps wakePhrase
+		rejectProc.hangNext = true;
+		await assert.rejects(() => controller.setPhrase("Atlas"), /timed out/i);
+		assert.ok(rejectProc.kills.includes("SIGKILL"), "timed-out worker must be killed with SIGKILL");
+		assert.equal(controller.status().running, false, "timeout must clear running=false");
+		assert.equal(controller.status().mode, "idle", "timeout must clear workerMode='idle'");
+		assert.match(String(controller.status().error), /timed out/i);
+		assert.equal(controller.status().wakePhrase, "Socrates", "timed-out setPhrase must not overwrite wakePhrase");
+
+		// 6. proc.on("error") clears running/mode and records error
+		await controller.start({ wakePhrase: "Socrates" });
+		const errProc = spawnedProcs.at(-1)!;
+		errProc.emit("error", new Error("EPIPE worker crash"));
+		assert.equal(controller.status().running, false);
+		assert.equal(controller.status().mode, "idle");
+		assert.match(String(controller.status().error), /EPIPE worker crash/);
+		assert.ok(errProc.kills.includes("SIGKILL"));
+
+		// 7. Concurrent stop() during init MUST NOT leave running=true if init reply arrives late!
+		let holdNextInit = true;
+		const raceProcs: FakeProc[] = [];
+		const raceController = createWakeWordController({
+			dataDir,
+			requestTimeoutMs: 500,
+			forkImpl: () => {
+				const p = new FakeProc();
+				p.holdInit = holdNextInit;
+				holdNextInit = false;
+				raceProcs.push(p);
+				return p;
+			},
+		});
+		const startPromise = raceController.start({ wakePhrase: "Socrates" });
+		const racingProc = raceProcs[0]!;
+		const initMsg = racingProc.sent.find((m) => m.type === "init")!;
+		// Trigger stop() while init is still pending, then emit a late ok init reply before stop closes
+		const stopPromise = raceController.stop();
+		racingProc.emit("message", { id: initMsg.id, ok: true, sherpaAvailable: true, mode: "sherpa-kws" });
+		await Promise.all([startPromise, stopPromise]);
+		assert.equal(raceController.status().running, false, "concurrent stop() during init must leave running=false");
+		assert.equal(raceController.status().mode, "idle", "concurrent stop() during init must leave mode='idle'");
+
+		// 8. killImmediate synchronously sends SIGKILL
 		await controller.start({ wakePhrase: "Socrates" });
 		const liveProc = spawnedProcs.at(-1)!;
 		controller.killImmediate();
@@ -519,23 +573,38 @@ describe("Floating Mini-HUD window options and origin-guarded IPC", () => {
 		assert.deepEqual(hudWin.loadedUrls, [`${origin}/mini-hud`]);
 		assert.equal(trustedAppWindows.has(hudWin), true);
 
+		// page-title-updated is prevented so Chromium never overwrites "LearnHarness Mini-HUD"
+		let titleUpdatePrevented = false;
+		hudWin.emit("page-title-updated", { preventDefault: () => { titleUpdatePrevented = true; } });
+		assert.equal(titleUpdatePrevented, true, "page-title-updated must call event.preventDefault()");
+
 		// Navigation guard prevents leaving loopback origin; window.open is denied
 		let navPrevented = false;
 		hudWin.webContents.emit("will-navigate", { preventDefault: () => { navPrevented = true; } }, "https://evil.example/");
 		assert.equal(navPrevented, true);
 		assert.deepEqual(hudWin.webContents.windowOpenHandler?.({ url: "https://evil.example/" }), { action: "deny" });
 
-		// Sync state pushes sanitized snapshot to Mini-HUD
+		// Sync state pushes sanitized snapshot to Mini-HUD and preserves demoReady when omitted
 		handlers.get(HUD_IPC.syncState)!(trustedMainEvent, {
 			subject: "Finansiel Risikostyring",
 			phase: "awake",
 			streamingAudio: true,
 			screenActive: true,
 			screenSourceLabel: "Display 1",
+			demoReady: { jobId: "job_demo_1", kind: "demo", title: "Bond Convexity", at: 1234 },
 		});
 		assert.equal(sentHud.length, 1);
 		assert.equal(sentHud[0]![0], HUD_IPC.statePush);
 		assert.equal((sentHud[0]![1] as { subject: string }).subject, "Finansiel Risikostyring");
+		assert.equal((sentHud[0]![1] as { demoReady: { jobId: string } | null }).demoReady?.jobId, "job_demo_1");
+
+		// Subsequent routine sync omitting demoReady MUST preserve demoReady
+		handlers.get(HUD_IPC.syncState)!(trustedMainEvent, { phase: "speaking" });
+		assert.equal((sentHud[1]![1] as { demoReady: { jobId: string } | null }).demoReady?.jobId, "job_demo_1");
+
+		// Explicit demoReady: null clears it
+		handlers.get(HUD_IPC.syncState)!(trustedMainEvent, { demoReady: null });
+		assert.equal((sentHud[2]![1] as { demoReady: unknown }).demoReady, null);
 
 		// Action from Mini-HUD forwards to main window and expand-main focuses main
 		const trustedHudEvent = { sender: hudWin.webContents, senderFrame: hudWin.webContents.mainFrame };
