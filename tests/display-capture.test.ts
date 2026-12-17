@@ -46,6 +46,8 @@ describe("display-capture origin normalization & loopback policy", () => {
 			"http://127.0.0.1:43210#",
 			"http://127.0.0.1:43210#frag",
 			"http://user:pass@127.0.0.1:43210/",
+			"http://@127.0.0.1:3000",
+			"http://:@127.0.0.1:3000/",
 			" http://127.0.0.1:43210",
 			"http:\\\\127.0.0.1:43210",
 			null,
@@ -420,6 +422,90 @@ describe("display-capture controller", () => {
 		assert.equal(getSourceCalls, 0);
 	});
 
+	it("handleDisplayMediaRequest denies with callback(null) if window is destroyed or navigates away while getSources is pending", async () => {
+		// 1) Wayland portal path: window destroyed while portal getSources is pending.
+		{
+			let resolvePortal!: (sources: unknown[]) => void;
+			const controller = createDisplayCaptureController({
+				desktopCapturer: {
+					getSources: () => new Promise((resolve) => { resolvePortal = resolve; }),
+				},
+				platform: "linux",
+				env: { WAYLAND_DISPLAY: "wayland-1" },
+				release: "6.12.0",
+			});
+			const { win, mainFrame } = createTrustedWindow(11);
+			let destroyed = false;
+			win.isDestroyed = () => destroyed;
+			const trustedAppWindows = new Set([win]);
+			const results: unknown[] = [];
+
+			const pending = controller.handleDisplayMediaRequest(
+				{ frame: mainFrame, securityOrigin: `${allowedOrigin}/`, videoRequested: true },
+				(res: unknown) => results.push(res),
+				{ allowedOrigin, trustedAppWindows },
+			);
+			destroyed = true;
+			resolvePortal(createSources());
+			await pending;
+			assert.deepEqual(results, [null]);
+		}
+
+		// 2) Wayland portal path: window navigates to a foreign origin while portal getSources is pending.
+		{
+			let resolvePortal!: (sources: unknown[]) => void;
+			const controller = createDisplayCaptureController({
+				desktopCapturer: {
+					getSources: () => new Promise((resolve) => { resolvePortal = resolve; }),
+				},
+				platform: "linux",
+				env: { WAYLAND_DISPLAY: "wayland-1" },
+				release: "6.12.0",
+			});
+			const { win, mainFrame } = createTrustedWindow(12);
+			const trustedAppWindows = new Set([win]);
+			const results: unknown[] = [];
+
+			const pending = controller.handleDisplayMediaRequest(
+				{ frame: mainFrame, securityOrigin: `${allowedOrigin}/`, videoRequested: true },
+				(res: unknown) => results.push(res),
+				{ allowedOrigin, trustedAppWindows },
+			);
+			mainFrame.url = "https://evil.example/phish";
+			mainFrame.origin = "https://evil.example";
+			resolvePortal(createSources());
+			await pending;
+			assert.deepEqual(results, [null]);
+		}
+
+		// 3) In-app-picker path: window navigates away (or closes) while getSources is pending.
+		{
+			let resolveSources!: (sources: unknown[]) => void;
+			const controller = createDisplayCaptureController({
+				desktopCapturer: {
+					getSources: () => new Promise((resolve) => { resolveSources = resolve; }),
+				},
+				platform: "win32",
+				env: {},
+				release: "10.0.22631",
+			});
+			const { win, mainFrame } = createTrustedWindow(13);
+			const trustedAppWindows = new Set([win]);
+			controller.selectSource("screen:0:0", 13);
+			const results: unknown[] = [];
+
+			const pending = controller.handleDisplayMediaRequest(
+				{ frame: mainFrame, securityOrigin: `${allowedOrigin}/`, videoRequested: true },
+				(res: unknown) => results.push(res),
+				{ allowedOrigin, trustedAppWindows },
+			);
+			mainFrame.detached = true;
+			resolveSources(createSources());
+			await pending;
+			assert.deepEqual(results, [null]);
+		}
+	});
+
 	it("permission helpers reject subframes, opaque securityOrigin, untrusted windows, and non-loopback origins", () => {
 		const trusted = createTrustedWindow(1);
 		const untrusted = createTrustedWindow(2);
@@ -563,6 +649,43 @@ describe("display-capture controller", () => {
 			trustedAppWindows.add(win);
 		}
 	});
+
+	it("registerIPC rejects non-loopback origin (e.g. LAN LH_DEV_URL) on list-sources, select-source, and all channels", () => {
+		const nonLoopbackOrigin = "http://192.168.1.10:3000";
+		const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+		let getSourcesCalled = 0;
+		const { win, webContents, mainFrame } = createTrustedWindow(43, `${nonLoopbackOrigin}/chat/1`, nonLoopbackOrigin);
+		const event = { sender: webContents, senderFrame: mainFrame };
+		const trustedAppWindows = new Set([win]);
+		const BrowserWindow = { fromWebContents: (sender: unknown) => sender === webContents ? win : null };
+
+		const controller = createDisplayCaptureController({
+			desktopCapturer: {
+				getSources: async () => {
+					getSourcesCalled++;
+					return createSources();
+				},
+			},
+			platform: "linux",
+			env: { XDG_SESSION_TYPE: "x11" },
+			release: "6.12.0",
+		});
+		controller.registerIPC({
+			ipcMain: { handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => handlers.set(channel, fn) },
+			BrowserWindow,
+			trustedAppWindows,
+			origin: nonLoopbackOrigin,
+		});
+
+		for (const channel of Object.values(IPC_CHANNELS) as string[]) {
+			assert.throws(
+				() => handlers.get(channel)!(event, "screen:0:0"),
+				/Untrusted desktop request/,
+				`non-loopback ${channel} must fail closed`,
+			);
+		}
+		assert.equal(getSourcesCalled, 0);
+	});
 });
 
 describe("electron/main.cjs and electron/preload.cjs display-capture wiring", () => {
@@ -580,19 +703,22 @@ describe("electron/main.cjs and electron/preload.cjs display-capture wiring", ()
 		const switches: Array<[string, string]> = [];
 		const handles = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 		const getSourcesCalls: unknown[] = [];
+		const logs: string[] = [];
 		let permReqHandler: ((wc: unknown, permission: string, cb: (allowed: boolean) => void, details: Record<string, unknown>) => void) | undefined;
 		let permCheckHandler: ((wc: unknown, permission: string, origin: string, details?: Record<string, unknown>) => boolean) | undefined;
-		let displayHandler: ((req: unknown, cb: (grant: unknown) => void) => void) | undefined;
+		let displayHandler: ((req: unknown, cb: (grant: unknown) => void) => unknown) | undefined;
 		let displayOptions: unknown;
 		const windows: FakeWindow[] = [];
 		let nextWcId = 1;
+		const devUrl = env.LH_DEV_URL ?? "http://127.0.0.1:9000";
+		const devOrigin = new URL(devUrl).origin;
 
 		class FakeWebContents extends EventEmitter {
 			id = nextWcId++;
 			mainFrame: { url: string; origin: string; detached: boolean; top?: unknown };
 			constructor() {
 				super();
-				this.mainFrame = { url: "http://127.0.0.1:9000/", origin: "http://127.0.0.1:9000", detached: false };
+				this.mainFrame = { url: `${devOrigin}/`, origin: devOrigin, detached: false };
 				this.mainFrame.top = this.mainFrame;
 			}
 			setWindowOpenHandler() {}
@@ -674,7 +800,7 @@ describe("electron/main.cjs and electron/preload.cjs display-capture wiring", ()
 			__dirname: path.dirname(mainFile),
 			URL,
 			AbortController,
-			console: { log() {}, error() {} },
+			console: { log(msg: unknown) { logs.push(String(msg)); }, error() {} },
 		});
 
 		runInContext(mainSource, context, { filename: mainFile });
@@ -684,6 +810,7 @@ describe("electron/main.cjs and electron/preload.cjs display-capture wiring", ()
 			handles,
 			windows,
 			getSourcesCalls,
+			logs,
 			get permReqHandler() { return permReqHandler; },
 			get permCheckHandler() { return permCheckHandler; },
 			get displayHandler() { return displayHandler; },
@@ -710,8 +837,12 @@ describe("electron/main.cjs and electron/preload.cjs display-capture wiring", ()
 		assert.equal(f.permCheckHandler!(sender, "display-capture", "http://127.0.0.1:9001/", { isMainFrame: true }), false);
 		assert.equal(f.permCheckHandler!(sender, "display-capture", "https://evil.example/", { isMainFrame: true }), false);
 		assert.equal(f.permCheckHandler!(sender, "geolocation", "http://127.0.0.1:9000/", { isMainFrame: true }), false);
-		// Trailing slash also works for clipboard/media/local-fonts checks.
+		// Trailing slash also works for clipboard/media/local-fonts checks; mic dictation (audio / undefined) stays allowed while video is gated.
 		assert.equal(f.permCheckHandler!(sender, "clipboard-sanitized-write", "http://127.0.0.1:9000/"), true);
+		assert.equal(f.permCheckHandler!(sender, "media", "http://127.0.0.1:9000/", { mediaType: "audio" }), true);
+		assert.equal(f.permCheckHandler!(sender, "media", "http://127.0.0.1:9000/"), true);
+		assert.equal(f.permCheckHandler!(sender, "media", "http://127.0.0.1:9000/", { mediaType: "video", isMainFrame: false, requestingUrl: "http://127.0.0.1:9000/embed" }), false);
+		assert.equal(f.permCheckHandler!(sender, "media", "http://127.0.0.1:9000/", { mediaType: "video", isMainFrame: true, requestingUrl: "http://127.0.0.1:9000/chat/1" }), true);
 
 		const reqResults: boolean[] = [];
 		f.permReqHandler!(sender, "display-capture", (ok) => reqResults.push(ok), { isMainFrame: true, requestingUrl: "http://127.0.0.1:9000/chat/1", securityOrigin: "http://127.0.0.1:9000/" });
@@ -721,6 +852,30 @@ describe("electron/main.cjs and electron/preload.cjs display-capture wiring", ()
 		f.permReqHandler!(sender, "display-capture", (ok) => reqResults.push(ok), { isMainFrame: true, requestingUrl: "https://evil.example/" });
 		f.permReqHandler!(sender, "display-capture", (ok) => reqResults.push(ok), { isMainFrame: true, requestingUrl: "not-a-url" });
 		assert.deepEqual(reqResults, [true, false, false, false, false, false]);
+
+		// Electron 44 getDisplayMedia() sends permission="media" with mediaTypes=[]: strictly guarded by display-capture policy,
+		// while audio-only mic dictation (mediaTypes=["audio"]) continues working normally via fromOwnOrigin.
+		const mediaReqResults: boolean[] = [];
+		f.permReqHandler!(sender, "media", (ok) => mediaReqResults.push(ok), { mediaTypes: [], isMainFrame: false, requestingUrl: "http://127.0.0.1:9000/embed", securityOrigin: "http://127.0.0.1:9000/" });
+		f.permReqHandler!(untrustedWc, "media", (ok) => mediaReqResults.push(ok), { mediaTypes: [], isMainFrame: true, requestingUrl: "http://127.0.0.1:9000/chat/1", securityOrigin: "http://127.0.0.1:9000/" });
+		f.permReqHandler!(sender, "media", (ok) => mediaReqResults.push(ok), { mediaTypes: [], isMainFrame: true, requestingUrl: "http://127.0.0.1:9000/chat/1", securityOrigin: "" });
+		f.permReqHandler!(sender, "media", (ok) => mediaReqResults.push(ok), { mediaTypes: [], isMainFrame: true, requestingUrl: "http://127.0.0.1:9000/chat/1", securityOrigin: "http://127.0.0.1:9000/" });
+		f.permReqHandler!(sender, "media", (ok) => mediaReqResults.push(ok), { mediaTypes: ["audio"], isMainFrame: false, requestingUrl: "http://127.0.0.1:9000/chat/1" });
+		f.permReqHandler!(sender, "media", (ok) => mediaReqResults.push(ok), { mediaTypes: ["audio", "video"], isMainFrame: false, requestingUrl: "http://127.0.0.1:9000/embed", securityOrigin: "http://127.0.0.1:9000/" });
+		assert.deepEqual(mediaReqResults, [false, false, false, true, true, false]);
+
+		// Non-loopback LH_DEV_URL cannot bypass display-capture via mediaTypes=[] either.
+		const lan = bootMain({ platform: "darwin", env: { LH_DEV_URL: "http://192.168.1.10:9000" }, release: "24.2.0" });
+		await lan.run("main()");
+		const lanSender = lan.windows[0]!.webContents;
+		const lanMediaResults: boolean[] = [];
+		lan.permReqHandler!(lanSender, "media", (ok) => lanMediaResults.push(ok), {
+			mediaTypes: [],
+			isMainFrame: true,
+			requestingUrl: "http://192.168.1.10:9000/chat/1",
+			securityOrigin: "http://192.168.1.10:9000/",
+		});
+		assert.deepEqual(lanMediaResults, [false]);
 
 		// Capabilities report Wayland portal strategy with canListSources=false.
 		assert.deepEqual(f.handles.get(IPC_CHANNELS.capabilities)!(trusted), {
@@ -749,6 +904,24 @@ describe("electron/main.cjs and electron/preload.cjs display-capture wiring", ()
 		assert.equal(ownGrant[0]?.video?.id, "screen:0:0");
 		assert.equal(ownGrant[0]?.audio, undefined);
 		assert.deepEqual(f.getSourcesCalls, [{ types: ["screen", "window"], thumbnailSize: { width: 0, height: 0 }, fetchWindowIcons: false }]);
+
+		// Async rejection from Electron's callback is caught and logged without an unhandledRejection.
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			await f.displayHandler!(
+				{ frame: sender.mainFrame, securityOrigin: "http://127.0.0.1:9000/", videoRequested: true },
+				() => {
+					throw new Error("electron callback exploded");
+				},
+			);
+			await new Promise((r) => setImmediate(r));
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+		assert.deepEqual(unhandled, []);
+		assert.ok(f.logs.some((line) => line.includes("display-capture: handler error: electron callback exploded")));
 	});
 
 	it("enables useSystemPicker only on macOS 15+ (Darwin >= 24), clears pendingSelection on did-navigate/closed, and skips controller creation in --browser-service", async () => {

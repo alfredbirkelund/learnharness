@@ -25,7 +25,7 @@ const IPC_CHANNELS = Object.freeze({
  *  paths, queries, hashes, credentials, opaque "null" origins, and malformed input. */
 function normalizeOrigin(raw) {
 	if (typeof raw !== "string" || raw.length === 0) return null;
-	if (raw.trim() !== raw || raw.includes("?") || raw.includes("#") || raw.includes("\\")) return null;
+	if (raw.trim() !== raw || raw.includes("?") || raw.includes("#") || raw.includes("\\") || raw.includes("@")) return null;
 	let parsed;
 	try {
 		parsed = new URL(raw);
@@ -316,6 +316,12 @@ function createDisplayCaptureController({
 			respond(null);
 			return;
 		}
+		const normalizedAllowed = normalizeOrigin(allowedOrigin);
+		const isStillTrusted = () =>
+			isTrustedWindow(trustedWin, trustedAppWindows) &&
+			!(typeof trustedWin.webContents?.isDestroyed === "function" && trustedWin.webContents.isDestroyed()) &&
+			extractRequestOrigin(request) === normalizedAllowed &&
+			isMainFrameOriginAllowed(trustedWin.webContents, normalizedAllowed);
 
 		if (isWaylandPortal) {
 			if (typeof desktopCapturer?.getSources !== "function") {
@@ -330,6 +336,10 @@ function createDisplayCaptureController({
 					fetchWindowIcons: false,
 				});
 			} catch {
+				respond(null);
+				return;
+			}
+			if (!isStillTrusted()) {
 				respond(null);
 				return;
 			}
@@ -365,6 +375,10 @@ function createDisplayCaptureController({
 			respond(null);
 			return;
 		}
+		if (!isStillTrusted()) {
+			respond(null);
+			return;
+		}
 		const matched = Array.isArray(sources) ? sources.find((s) => s && s.id === selection.sourceId) : null;
 		if (!matched) {
 			respond(null);
@@ -376,6 +390,9 @@ function createDisplayCaptureController({
 
 	function registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin, trustedSender = defaultTrustedSender }) {
 		const requireTrusted = (event) => {
+			if (!isDisplayCaptureAllowed(origin, origin)) {
+				throw new Error("Untrusted desktop request.");
+			}
 			const win = BrowserWindow.fromWebContents(event.sender);
 			if (!isTrustedWindow(win, trustedAppWindows) || !trustedSender(event, origin, BrowserWindow)) {
 				throw new Error("Untrusted desktop request.");

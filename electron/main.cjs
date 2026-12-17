@@ -401,17 +401,27 @@ function createWindow(url, beforeLoad) {
 	// loopback-origin only — Electron's default is auto-approve-everything,
 	// and we do not ship that.
 	// "local-fonts": the appearance section's reading-font picker (2026-09-26).
-	// "display-capture": opt-in screen/window capture for trusted loopback main frames.
-	const allowedPermissions = new Set(["media", "display-capture", "clipboard-sanitized-write", "local-fonts"]);
+	// "display-capture" (and non-audio-only "media", including Electron 44's
+	// getDisplayMedia() permission request with details.mediaTypes === []) is
+	// intentionally omitted from allowedPermissions so it can never fall through
+	// to fromOwnOrigin; it is strictly gated by the display-capture guards below.
+	const allowedPermissions = new Set(["media", "clipboard-sanitized-write", "local-fonts"]);
 	const fromOwnOrigin = (origin, permission) => {
 		const normalizedAllowed = normalizeOrigin(allowedOrigin());
 		return Boolean(normalizedAllowed) && normalizeOrigin(origin) === normalizedAllowed && allowedPermissions.has(permission);
 	};
-	const isDisplayCapturePermission = (permission, details) =>
+	const isAudioOnlyMediaRequest = (details) =>
+		Array.isArray(details?.mediaTypes) &&
+		details.mediaTypes.length > 0 &&
+		details.mediaTypes.every((t) => t === "audio");
+	const isDisplayCapturePermissionRequest = (permission, details) =>
 		permission === "display-capture" ||
-		(permission === "media" && (details?.mediaType === "video" || (Array.isArray(details?.mediaTypes) && details.mediaTypes.includes("video"))));
+		(permission === "media" && !isAudioOnlyMediaRequest(details));
+	const isDisplayCapturePermissionCheck = (permission, details) =>
+		permission === "display-capture" ||
+		(permission === "media" && details?.mediaType === "video");
 	session.defaultSession.setPermissionRequestHandler((requestWc, permission, callback, details) => {
-		if (isDisplayCapturePermission(permission, details)) {
+		if (isDisplayCapturePermissionRequest(permission, details)) {
 			callback(isDisplayCapturePermissionRequestAllowed({
 				wc: requestWc,
 				details,
@@ -430,7 +440,7 @@ function createWindow(url, beforeLoad) {
 		callback(fromOwnOrigin(requestOrigin, permission));
 	});
 	session.defaultSession.setPermissionCheckHandler((checkWc, permission, origin, details) => {
-		if (isDisplayCapturePermission(permission, details)) {
+		if (isDisplayCapturePermissionCheck(permission, details)) {
 			return isDisplayCapturePermissionCheckAllowed({
 				wc: checkWc,
 				origin,
@@ -447,6 +457,8 @@ function createWindow(url, beforeLoad) {
 			(request, callback) => displayCapture.handleDisplayMediaRequest(request, callback, {
 				allowedOrigin: allowedOrigin(),
 				trustedAppWindows,
+			}).catch((err) => {
+				log(`display-capture: handler error: ${err?.message ?? err}`);
 			}),
 			displayCapture.handlerOptions,
 		);
