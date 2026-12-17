@@ -7,11 +7,12 @@
  * `<userData>/sync-secrets.json` (mode 0600, atomic rename).
  *
  * Security boundaries:
- *  - Renderer IPC exposes ONLY `set`, `has`, and `delete` to trusted loopback
- *    windows — plaintext tokens are NEVER returned over renderer IPC.
  *  - The private Next server child reads/writes tokens over inherited Node IPC
  *    (`lh:sync:secrets`), mirroring electron/chatgpt-ipc.cjs.
- *  - Refuses to store plaintext if safeStorage encryption is unavailable.
+ *  - Plaintext tokens and secret mutation channels are NEVER exposed to
+ *    renderer windows over preload/IPC.
+ *  - Refuses to store plaintext if safeStorage encryption is unavailable
+ *    (including Chromium's Linux `basic_text` fallback).
  */
 
 const fs = require("node:fs");
@@ -91,7 +92,7 @@ function resolveDefaultSafeStorage() {
  * Create an encrypted sync-secret store using Electron's `safeStorage`.
  * `safeStorage` and `io` are injectable for unit testing without Electron.
  */
-function createSyncSecretsStore({ file, safeStorage, io = fs }) {
+function createSyncSecretsStore({ file, safeStorage, io = fs, platform = process.platform }) {
 	if (!file || typeof file !== "string") {
 		throw new Error("sync-secrets store requires a file path");
 	}
@@ -99,13 +100,23 @@ function createSyncSecretsStore({ file, safeStorage, io = fs }) {
 
 	function isAvailable() {
 		try {
-			return Boolean(
-				storage &&
-				typeof storage.isEncryptionAvailable === "function" &&
-				storage.isEncryptionAvailable() &&
-				typeof storage.encryptString === "function" &&
-				typeof storage.decryptString === "function",
-			);
+			if (
+				!storage ||
+				typeof storage.isEncryptionAvailable !== "function" ||
+				!storage.isEncryptionAvailable() ||
+				typeof storage.encryptString !== "function" ||
+				typeof storage.decryptString !== "function"
+			) {
+				return false;
+			}
+			if (
+				platform === "linux" &&
+				typeof storage.getSelectedStorageBackend === "function" &&
+				storage.getSelectedStorageBackend() === "basic_text"
+			) {
+				return false;
+			}
+			return true;
 		} catch {
 			return false;
 		}
@@ -215,36 +226,9 @@ function attachSyncSecretsChild(child, store) {
 	};
 }
 
-/** Register renderer-facing secret management IPC (set / has / delete ONLY — never get). */
-function registerSyncSecretsIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin, store, trustedSender }) {
-	const requireTrusted = (event) => {
-		const win = BrowserWindow.fromWebContents(event.sender);
-		if (!trustedAppWindows.has(win) || !trustedSender(event, origin, BrowserWindow)) {
-			throw new Error("Untrusted desktop sync request.");
-		}
-	};
-
-	ipcMain.handle("lh:sync:secret-set", (event, key, value) => {
-		requireTrusted(event);
-		store.set(key, value);
-		return { ok: true };
-	});
-
-	ipcMain.handle("lh:sync:secret-has", (event, key) => {
-		requireTrusted(event);
-		return { ok: true, has: store.has(key) };
-	});
-
-	ipcMain.handle("lh:sync:secret-delete", (event, key) => {
-		requireTrusted(event);
-		return { ok: true, deleted: store.delete(key) };
-	});
-}
-
 module.exports = {
 	SYNC_SECRETS_IPC_CHANNEL,
 	validateSecretKey,
 	createSyncSecretsStore,
 	attachSyncSecretsChild,
-	registerSyncSecretsIPC,
 };

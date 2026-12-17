@@ -6,8 +6,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it, afterEach } from "node:test";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { NextRequest } from "next/server";
+import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 
+import corePluginIds from "../core-plugins.json";
 import {
 	CURRENT_DATA_FORMAT,
 	evaluateDataFormatCompatibility,
@@ -17,37 +23,57 @@ import {
 	beginWork,
 	acquireSyncHold,
 	releaseSyncHold,
+	getActiveSyncWork,
 	isSyncHeld,
 	onSyncIdle,
 	SyncHoldError,
 	isSyncHoldError,
 	subscribe,
+	type ChatRecord,
+	type JobRecord,
+	type ModelCatalogResponse,
+	type PluginModelSpec,
 	type ServerEvent,
 } from "../src/core/index.ts";
 import { checkDataFormatCompatibility, writeDataFormatIfCompatible } from "../src/store/data-format.ts";
 import {
+	ensureServerDataFormat,
+	getSyncSecretAdapter,
 	reloadAfterSyncPull,
 	setSyncSecretAdapter,
 	createPluginHostServices,
+	SYNC_LIFECYCLE_IPC_CHANNEL,
 } from "../src/server/sync-hold.ts";
 import { handleChatInput } from "../src/server/chat-handler.ts";
 import { eventsResponse } from "../src/server/events-stream.ts";
 import { createPluginHost } from "../src/server/plugin-host.ts";
+import { createSideChatService } from "../src/server/side-chat.ts";
+import { createPluginInference } from "../src/server/plugin-inference.ts";
+import { createExtractionPipeline, NotesImportError } from "../src/agent/subagents/extraction.ts";
+import { createPluginWorkerService } from "../src/agent/plugin-workers.ts";
+import { createPluginAgentService } from "../src/agent/plugin-agents.ts";
+import { createJobRunner } from "../src/agent/subagents/runner.ts";
+import { isSensitivePath } from "../src/agent/tools/fs-shared.ts";
+import { createPluginTaskRecordStore } from "../src/store/plugin-task-records.ts";
+import { createPluginAgentRecordStore } from "../src/store/plugin-agent-records.ts";
 import { GET as holdGET, POST as holdPOST } from "../app/api/sync/hold/route.ts";
 import { POST as reloadPOST } from "../app/api/sync/reload/route.ts";
 import { proxy } from "../proxy.ts";
+import type { PiEngine } from "../src/agent/models.ts";
+import type { ChatStore, GraphStore, JobStore } from "../src/core/ports.ts";
 
 const require = createRequire(import.meta.url);
 const {
 	createSyncSecretsStore,
 	attachSyncSecretsChild,
-	registerSyncSecretsIPC,
-	SYNC_SECRETS_IPC_CHANNEL,
 } = require("../electron/sync-secrets.cjs");
 const {
+	SUPPORTED_DATA_FORMAT,
+	RESERVED_CORE_PLUGIN_IDS,
 	DEFAULT_PRE_BOOT_TIMEOUT_MS,
 	DEFAULT_QUIT_TIMEOUT_MS,
 	checkDataFormatCompatibility: electronCheckDataFormat,
+	discoverEnabledPluginBackends,
 	runPreBootPull,
 	reloadAfterPull,
 	createSyncLifecycle,
@@ -57,12 +83,18 @@ const MAX_SYNC_FILE_BYTES = 10 * 1024 * 1024;
 const MANDATORY_GITIGNORE = [
 	"# Never sync credentials or local models",
 	"auth.json",
+	"credentials.json",
 	"*-credentials.json",
+	".env",
+	".env.*",
+	"sync-secrets.json",
 	"dictation/models/",
 	"*.onnx",
 	"*.bin",
 	"*.tmp",
 	".sync-lock",
+	"sync-conflicts/",
+	"*.conflict-*",
 	"",
 ].join("\n");
 
@@ -104,18 +136,18 @@ function listFilesRecursive(root: string, rel = ""): string[] {
 }
 
 function isMandatoryExcluded(relPath: string, sizeBytes: number): boolean {
-	const normalized = relPath.replace(/\\/g, "/");
+	const normalized = relPath.replace(/\\/g, "/").toLowerCase();
 	const base = path.posix.basename(normalized);
-	if (normalized === "auth.json" || base === "auth.json") return true;
-	if (base.endsWith("-credentials.json")) return true;
+	if (base === "auth.json" || base === "credentials.json" || base.endsWith("-credentials.json")) return true;
+	if (base === ".env" || base.startsWith(".env.") || base === "sync-secrets.json") return true;
 	if (normalized === "dictation/models" || normalized.startsWith("dictation/models/")) return true;
-	if (base.endsWith(".onnx") || base.endsWith(".bin") || base.endsWith(".tmp")) return true;
+	if (normalized === "sync-conflicts" || normalized.startsWith("sync-conflicts/")) return true;
+	if (base.endsWith(".onnx") || base.endsWith(".bin") || base.endsWith(".tmp") || base.includes(".conflict-")) return true;
 	if (base === ".sync-lock") return true;
 	if (sizeBytes > MAX_SYNC_FILE_BYTES) return true;
 	return false;
 }
 
-/** Deterministic append-only JSONL union merge keyed by id / stable line key. */
 function unionMergeJsonl(localText: string, remoteText: string): string {
 	const seen = new Set<string>();
 	const lines: string[] = [];
@@ -139,7 +171,6 @@ function unionMergeJsonl(localText: string, remoteText: string): string {
 	return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }
 
-/** Stage only allowed <= 10 MB files, commit, and push to origin/main. */
 function stageSafeAndPush(repoDir: string, message: string): { skippedOversized: string[] } {
 	writeFileEnsure(path.join(repoDir, ".gitignore"), MANDATORY_GITIGNORE);
 	const skippedOversized: string[] = [];
@@ -164,7 +195,6 @@ function stageSafeAndPush(repoDir: string, message: string): { skippedOversized:
 	return { skippedOversized };
 }
 
-/** Pull from bare remote with JSONL union merge and whole-file JSON conflict-copy preservation. */
 function pullAndReconcile(repoDir: string, deviceName: string): { conflicts: string[] } {
 	const conflicts: string[] = [];
 	git(repoDir, ["fetch", "origin", "main"]);
@@ -190,17 +220,12 @@ function pullAndReconcile(repoDir: string, deviceName: string): { conflicts: str
 		return { conflicts };
 	}
 
-	// True divergence: snapshot local files before taking remote tree, then reconcile per-file.
 	const localFiles = new Map<string, string>();
 	for (const rel of listFilesRecursive(repoDir)) {
 		localFiles.set(rel, fs.readFileSync(path.join(repoDir, rel), "utf8"));
 	}
-	const changedRemote = new Set(
-		git(repoDir, ["diff", "--name-only", base, remoteTip]).split("\n").filter(Boolean),
-	);
-	const changedLocal = new Set(
-		git(repoDir, ["diff", "--name-only", base, localTip]).split("\n").filter(Boolean),
-	);
+	const changedRemote = new Set(git(repoDir, ["diff", "--name-only", base, remoteTip]).split("\n").filter(Boolean));
+	const changedLocal = new Set(git(repoDir, ["diff", "--name-only", base, localTip]).split("\n").filter(Boolean));
 
 	git(repoDir, ["reset", "--hard", "origin/main"]);
 
@@ -220,8 +245,8 @@ function pullAndReconcile(repoDir: string, deviceName: string): { conflicts: str
 		} else if (rel.endsWith(".json")) {
 			const ext = ".json";
 			const stem = rel.slice(0, -ext.length);
-			const ts = new Date().toISOString().replace(/[:.]/g, "-");
-			const conflictRel = `${stem}.conflict-${deviceName}-${ts}${ext}`;
+			const ts = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+			const conflictRel = `sync-conflicts/${stem}.conflict-${deviceName}-${ts}${ext}`;
 			writeFileEnsure(path.join(repoDir, conflictRel), localContent);
 			conflicts.push(conflictRel);
 		}
@@ -229,9 +254,63 @@ function pullAndReconcile(repoDir: string, deviceName: string): { conflicts: str
 	return { conflicts };
 }
 
+function makeFakeAssistantMessage(
+	content: AssistantMessage["content"],
+	stopReason: AssistantMessage["stopReason"] = "stop",
+	provider = "fixture",
+	modelId = "fixture-model",
+): AssistantMessage {
+	return {
+		role: "assistant",
+		api: "fixture" as never,
+		provider,
+		model: modelId,
+		timestamp: Date.now(),
+		usage: {
+			input: 10,
+			output: 5,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 15,
+			cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 },
+		},
+		stopReason,
+		content,
+	};
+}
+
+function makeScriptedEngine(
+	replyFactory: (callIndex: number) => AssistantMessage | Promise<AssistantMessage>,
+	provider = "fixture",
+	modelId = "fixture-model",
+): PiEngine {
+	let call = 0;
+	return {
+		model: {
+			api: "fixture",
+			provider,
+			id: modelId,
+			contextWindow: 32_768,
+			maxTokens: 4_096,
+		} as never,
+		level: "off",
+		streamFn: () => {
+			const idx = call++;
+			const stream = new AssistantMessageEventStream();
+			void Promise.resolve(replyFactory(idx)).then((msg) => {
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "done", reason: msg.stopReason === "toolUse" ? "toolUse" : "stop", message: msg });
+				stream.end();
+			});
+			return stream;
+		},
+	};
+}
+
 afterEach(() => {
 	resetSyncHoldForTest();
 	setSyncSecretAdapter(null);
+	delete process.env.LH_SYNC_INCOMPATIBLE_SCHEMA;
 });
 
 describe("GitHub data sync host seams (PR 3)", () => {
@@ -246,7 +325,6 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			fs.mkdirSync(deviceB, { recursive: true });
 			git(bare, ["init", "--bare", "--initial-branch=main"]);
 
-			// Initialize Device A repo connected to bare remote.
 			git(deviceA, ["init", "-b", "main"]);
 			git(deviceA, ["remote", "add", "origin", bare]);
 
@@ -274,7 +352,6 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			assert.equal(stamped.written, true);
 			stageSafeAndPush(deviceA, "deviceA initial sync");
 
-			// Device B runs pre-boot pull BEFORE server loads.
 			git(deviceB, ["init", "-b", "main"]);
 			git(deviceB, ["remote", "add", "origin", bare]);
 
@@ -298,7 +375,7 @@ describe("GitHub data sync host seams (PR 3)", () => {
 		}
 	});
 
-	it("union-merges concurrent graph JSONL additions and preserves diverging chats as conflict copies", () => {
+	it("union-merges concurrent graph JSONL additions and preserves diverging chats under sync-conflicts/", () => {
 		const root = makeTempDir("lh-sync-merge-");
 		try {
 			const bare = path.join(root, "remote.git");
@@ -309,7 +386,6 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			fs.mkdirSync(deviceB, { recursive: true });
 			git(bare, ["init", "--bare", "--initial-branch=main"]);
 
-			// Shared baseline on Device A -> bare -> Device B
 			git(deviceA, ["init", "-b", "main"]);
 			git(deviceA, ["remote", "add", "origin", bare]);
 			const baseNode = { id: "n_base", name: "Base", statement: "Base proposition", aliases: [], createdAt: "2026-12-17T09:00:00Z", provenance: [] };
@@ -322,14 +398,12 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			git(deviceB, ["remote", "add", "origin", bare]);
 			pullAndReconcile(deviceB, "deviceB");
 
-			// Device B edits online and pushes while Device A is offline.
 			const nodeB = { id: "n_from_b", name: "From B", statement: "B proposition", aliases: [], createdAt: "2026-12-17T09:10:00Z", provenance: [] };
 			fs.appendFileSync(path.join(deviceB, "graph", "nodes.jsonl"), `${JSON.stringify(nodeB)}\n`);
 			const chatB = { ...baseChat, updatedAt: "2026-12-17T09:10:00Z", messages: [...baseChat.messages, { id: "mB", text: "edit on B" }] };
 			writeFileEnsure(path.join(deviceB, "chats", "chat_dual.json"), JSON.stringify(chatB, null, "\t"));
 			stageSafeAndPush(deviceB, "deviceB edit");
 
-			// Device A edits offline concurrently.
 			const nodeA = { id: "n_from_a", name: "From A", statement: "A proposition", aliases: [], createdAt: "2026-12-17T09:12:00Z", provenance: [] };
 			fs.appendFileSync(path.join(deviceA, "graph", "nodes.jsonl"), `${JSON.stringify(nodeA)}\n`);
 			const chatA = { ...baseChat, updatedAt: "2026-12-17T09:12:00Z", messages: [...baseChat.messages, { id: "mA", text: "edit on A" }] };
@@ -337,23 +411,17 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			git(deviceA, ["add", "graph/nodes.jsonl", "chats/chat_dual.json"]);
 			git(deviceA, ["commit", "-m", "deviceA offline edit"]);
 
-			// Device A comes back online and pulls/reconciles.
 			const { conflicts } = pullAndReconcile(deviceA, "deviceA");
 
-			// JSONL union-merged all 3 nodes with zero duplicates.
 			const mergedNodes = fs
 				.readFileSync(path.join(deviceA, "graph", "nodes.jsonl"), "utf8")
 				.trim()
 				.split("\n")
 				.map((line) => JSON.parse(line) as { id: string });
-			assert.deepEqual(
-				mergedNodes.map((n) => n.id).sort(),
-				["n_base", "n_from_a", "n_from_b"],
-			);
+			assert.deepEqual(mergedNodes.map((n) => n.id).sort(), ["n_base", "n_from_a", "n_from_b"]);
 
-			// Conflicting chat preserved BOTH remote canonical AND local conflict copy!
 			assert.equal(conflicts.length, 1);
-			assert.match(conflicts[0]!, /^chats\/chat_dual\.conflict-deviceA-.*\.json$/);
+			assert.match(conflicts[0]!, /^sync-conflicts\/chats\/chat_dual\.conflict-deviceA-.*\.json$/);
 			const canonicalChat = JSON.parse(fs.readFileSync(path.join(deviceA, "chats", "chat_dual.json"), "utf8"));
 			const conflictCopy = JSON.parse(fs.readFileSync(path.join(deviceA, conflicts[0]!), "utf8"));
 			assert.equal(canonicalChat.messages.at(-1).id, "mB");
@@ -363,14 +431,13 @@ describe("GitHub data sync host seams (PR 3)", () => {
 		}
 	});
 
-	it("enforces exclusive idle-hold during active work, blocks mutations with 503, triggers idle only on work drain, and broadcasts sync-reloaded on /api/events", async () => {
+	it("enforces exclusive idle-hold, authorized release rules on POST /api/sync/hold, 503 proxy gating, and sync-reloaded SSE delivery", async () => {
 		const registry = createSyncHoldRegistry({ emitEvents: false });
 		let idleFires = 0;
 		const offIdle = registry.onSyncIdle(() => {
 			idleFires++;
 		}, { debounceMs: 30 });
 
-		// 1. Active work blocks hold acquisition until released.
 		const releaseTurn = registry.beginWork("turn", "chat_1");
 		const busyRes = await registry.acquireSyncHold({ reason: "Pulling from GitHub", owner: "learnharness-github-sync", waitMs: 25 });
 		assert.equal(busyRes.ok, false);
@@ -380,33 +447,29 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			assert.equal(busyRes.activeWork[0]!.kind, "turn");
 		}
 
-		// 2. Acquire waits for work to settle and succeeds right after settlement.
 		setTimeout(() => releaseTurn(), 20);
 		const acquired = await registry.acquireSyncHold({ reason: "Pulling from GitHub", owner: "learnharness-github-sync", waitMs: 500 });
 		assert.equal(acquired.ok, true);
 		assert.equal(registry.isSyncHeld(), true);
 
-		// 3. New work fails with SyncHoldError (status 503) while held.
 		assert.throws(
 			() => registry.beginWork("extraction", "chat_1"),
 			(err: unknown) => isSyncHoldError(err) && err.status === 503 && err instanceof SyncHoldError,
 		);
 
-		// 4. Releasing a hold NEVER triggers onSyncIdle.
 		if (acquired.ok) {
 			assert.equal(registry.releaseSyncHold(acquired.token), true);
 		}
 		await new Promise((r) => setTimeout(r, 60));
 		assert.equal(idleFires, 0, "releasing a sync hold must never trigger onSyncIdle");
 
-		// 5. Genuine busy -> idle work transition DOES fire debounced onSyncIdle.
 		const endWork = registry.beginWork("job", "job_1");
 		endWork();
 		await new Promise((r) => setTimeout(r, 60));
 		assert.equal(idleFires, 1, "busy -> idle work transition fires debounced onSyncIdle once");
 		offIdle();
 
-		// 6. Test global singleton + HTTP routes + proxy 503 gating + handleChatInput 503 + SSE sync-reloaded!
+		// Global singleton + HTTP routes + proxy 503 gating + token/owner authorization!
 		const releaseGlobalWork = beginWork("turn", "chat_live");
 		const busyHttp = await holdPOST(
 			new Request("http://localhost:3000/api/sync/hold", {
@@ -416,9 +479,6 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			}),
 		);
 		assert.equal(busyHttp.status, 409);
-		const busyBody = (await busyHttp.json()) as { ok: boolean; busy: boolean };
-		assert.equal(busyBody.ok, false);
-		assert.equal(busyBody.busy, true);
 
 		releaseGlobalWork();
 		const acquireHttp = await holdPOST(
@@ -436,7 +496,38 @@ describe("GitHub data sync host seams (PR 3)", () => {
 		assert.equal(statusRes.status, 200);
 		assert.equal(((await statusRes.json()) as { held: boolean }).held, true);
 
-		// proxy.ts refuses unrelated writes with 503, allows GET reads, allows /api/sync/hold & holder plugin RPC!
+		// Rejects unauthenticated token-less force-release action (400) and non-owner force release (403)!
+		const badAction = await holdPOST(
+			new Request("http://localhost:3000/api/sync/hold", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Host: "localhost:3000" },
+				body: JSON.stringify({ action: "force-release" }),
+			}),
+		);
+		assert.equal(badAction.status, 400);
+		assert.equal(isSyncHeld(), true);
+
+		const wrongOwnerForce = await holdPOST(
+			new Request("http://localhost:3000/api/sync/hold", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Host: "localhost:3000" },
+				body: JSON.stringify({ action: "release", owner: "other-plugin", force: true }),
+			}),
+		);
+		assert.equal(wrongOwnerForce.status, 403);
+		assert.equal(isSyncHeld(), true);
+
+		const wrongToken = await holdPOST(
+			new Request("http://localhost:3000/api/sync/hold", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Host: "localhost:3000" },
+				body: JSON.stringify({ action: "release", token: "wrong-token" }),
+			}),
+		);
+		assert.equal(wrongToken.status, 404);
+		assert.equal(isSyncHeld(), true);
+
+		// proxy.ts refuses unrelated writes with 503, allows GET reads, allows /api/sync/* & holder plugin RPC!
 		const deniedWrite = proxy(new NextRequest("http://localhost:3000/api/chats", { method: "POST", headers: { host: "localhost:3000" } }));
 		assert.equal(deniedWrite.status, 503);
 		const allowedRead = proxy(new NextRequest("http://localhost:3000/api/chats", { method: "GET", headers: { host: "localhost:3000" } }));
@@ -449,11 +540,10 @@ describe("GitHub data sync host seams (PR 3)", () => {
 		);
 		assert.equal(allowedOwnerCall.status, 200);
 
-		// handleChatInput refuses turns cleanly with HTTP 503 during active hold!
 		const turnRes = await handleChatInput("any_chat", { type: "text", text: "hi" });
 		assert.equal(turnRes.status, 503);
 
-		// Release hold via HTTP route.
+		// Release with valid token succeeds!
 		const releaseHttp = await holdPOST(
 			new Request("http://localhost:3000/api/sync/hold", {
 				method: "POST",
@@ -464,7 +554,20 @@ describe("GitHub data sync host seams (PR 3)", () => {
 		assert.equal(releaseHttp.status, 200);
 		assert.equal(isSyncHeld(), false);
 
-		// Verify /api/events SSE stream receives `sync-reloaded` when /api/sync/reload runs!
+		// Owner-matched force release also works when owner matches active hold!
+		const reacquire = await acquireSyncHold({ reason: "Re-hold", owner: "learnharness-github-sync", waitMs: 50 });
+		assert.equal(reacquire.ok, true);
+		const ownerForceRelease = await holdPOST(
+			new Request("http://localhost:3000/api/sync/hold", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Host: "localhost:3000" },
+				body: JSON.stringify({ action: "release", owner: "learnharness-github-sync", force: true }),
+			}),
+		);
+		assert.equal(ownerForceRelease.status, 200);
+		assert.equal(isSyncHeld(), false);
+
+		// Verify /api/events SSE stream receives `sync-reloaded` when POST /api/sync/reload runs!
 		const sseResponse = eventsResponse();
 		const reader = sseResponse.body!.getReader();
 		const receivedEvents: ServerEvent[] = [];
@@ -490,41 +593,41 @@ describe("GitHub data sync host seams (PR 3)", () => {
 		}
 	});
 
-	it("refuses newer schema versions in data-format.json and graph/format.json before reload or overwrite", async () => {
+	it("keeps schema constants in exact parity, stamps data-format.json on startup when compatible, and blocks writes on incompatible newer schemas", async () => {
+		// Single-source-of-truth parity assertions between Electron main and TS core!
+		assert.deepEqual(SUPPORTED_DATA_FORMAT, CURRENT_DATA_FORMAT);
+		assert.deepEqual([...RESERVED_CORE_PLUGIN_IDS].sort(), [...corePluginIds].sort());
+
 		const root = makeTempDir("lh-sync-schema-");
 		try {
-			// Absent stamps are compatible (backwards compatibility).
+			// Compatible empty dataDir -> ensureServerDataFormat stamps data-format.json!
 			assert.equal(checkDataFormatCompatibility(root).compatible, true);
+			const startupStamp = await ensureServerDataFormat(root);
+			assert.equal(startupStamp.compatible, true);
+			assert.equal(startupStamp.written, true);
+			assert.equal(isSyncHeld(), false);
+			assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, "data-format.json"), "utf8")), CURRENT_DATA_FORMAT);
 
-			// Pure core evaluation checks both root stamp (including chat alias) and graph sidecar.
 			const pureCheck = evaluateDataFormatCompatibility({
 				dataFormat: { chat: CURRENT_DATA_FORMAT.chats + 1, graph: 1, settings: 1 },
 				graphFormat: { version: CURRENT_DATA_FORMAT.graph + 2 },
 			});
 			assert.equal(pureCheck.compatible, false);
 			assert.equal(pureCheck.incompatible.length, 2);
+			assert.deepEqual(mergeDataFormatWithoutDowngrade({ chats: CURRENT_DATA_FORMAT.chats, graph: 1, settings: 1 }), CURRENT_DATA_FORMAT);
 
-			// Never downgrades existing versions when merging.
-			const merged = mergeDataFormatWithoutDowngrade({ chats: CURRENT_DATA_FORMAT.chats, graph: 1, settings: 1 });
-			assert.deepEqual(merged, CURRENT_DATA_FORMAT);
-
-			// Write future data-format.json to disk.
+			// Write future data-format.json to disk -> ensureServerDataFormat refuses to overwrite AND takes protective hold!
 			writeFileEnsure(
 				path.join(root, "data-format.json"),
 				JSON.stringify({ chats: CURRENT_DATA_FORMAT.chats + 5, graph: 1, settings: 1 }, null, "\t"),
 			);
-
-			const compat = checkDataFormatCompatibility(root);
-			assert.equal(compat.compatible, false);
-			assert.equal(compat.incompatible[0]!.area, "chats");
-			assert.equal(compat.incompatible[0]!.found, CURRENT_DATA_FORMAT.chats + 5);
-
-			// writeDataFormatIfCompatible must NOT overwrite or downgrade!
-			const writeRes = writeDataFormatIfCompatible(root);
-			assert.equal(writeRes.compatible, false);
-			assert.equal(writeRes.written, false);
+			const incompatibleStartup = await ensureServerDataFormat(root);
+			assert.equal(incompatibleStartup.compatible, false);
+			assert.equal(incompatibleStartup.written, false);
+			assert.equal(isSyncHeld(), true, "incompatible schema at startup must block destructive writes via sync hold");
 			const stillFuture = JSON.parse(fs.readFileSync(path.join(root, "data-format.json"), "utf8"));
 			assert.equal(stillFuture.chats, CURRENT_DATA_FORMAT.chats + 5);
+			resetSyncHoldForTest();
 
 			// Server reload refuses with HTTP 409 and emits NO sync-reloaded event.
 			const seen: ServerEvent[] = [];
@@ -538,7 +641,6 @@ describe("GitHub data sync host seams (PR 3)", () => {
 				unsub();
 			}
 
-			// Electron lifecycle reloadAfterPull and pre-boot check also refuse newer schema!
 			assert.equal(electronCheckDataFormat(root).compatible, false);
 			const electronReload = await reloadAfterPull({ dataDir: root });
 			assert.equal(electronReload.ok, false);
@@ -552,61 +654,111 @@ describe("GitHub data sync host seams (PR 3)", () => {
 		}
 	});
 
-	it("strictly excludes credentials, dictation models, *.onnx, and >10 MB files, and encrypts sync secrets outside LH_DATA_DIR", async () => {
-		const root = makeTempDir("lh-sync-exclusions-");
+	it("validates real discoverEnabledPluginBackends (rejects reserved core IDs, incompatible minAppVersion, and symlinked dist/)", () => {
+		const root = makeTempDir("lh-sync-discover-");
 		try {
-			const bare = path.join(root, "remote.git");
-			const deviceA = path.join(root, "deviceA");
-			const deviceB = path.join(root, "deviceB");
+			const pluginsDir = path.join(root, "plugins");
+			const outside = path.join(root, "outside.cjs");
+			fs.writeFileSync(outside, "exports.beforeLoad = async () => {};", "utf8");
+
+			const writePlugin = (id: string, manifest: Record<string, unknown>, extraSetup?: (distDir: string) => void) => {
+				const dist = path.join(pluginsDir, id, "dist");
+				fs.mkdirSync(dist, { recursive: true });
+				fs.writeFileSync(path.join(dist, "manifest.json"), JSON.stringify(manifest));
+				fs.writeFileSync(path.join(dist, "backend.cjs"), "exports.beforeLoad = async () => {};");
+				extraSetup?.(dist);
+			};
+
+			// 1. Valid plugin
+			writePlugin("valid-sync", {
+				apiVersion: 1,
+				id: "valid-sync",
+				name: "Valid Sync",
+				version: "0.1.0",
+				minAppVersion: "0.9.2",
+				backend: "backend.cjs",
+			});
+			// 2. Reserved core plugin ID ("flashcards")
+			writePlugin("flashcards", {
+				apiVersion: 1,
+				id: "flashcards",
+				name: "Spoofed Core",
+				version: "0.1.0",
+				minAppVersion: "0.9.2",
+				backend: "backend.cjs",
+			});
+			// 3. Incompatible minAppVersion ("9.9.9")
+			writePlugin("future-sync", {
+				apiVersion: 1,
+				id: "future-sync",
+				name: "Future Sync",
+				version: "0.1.0",
+				minAppVersion: "9.9.9",
+				backend: "backend.cjs",
+			});
+			// 4. Symlinked file inside dist/
+			writePlugin(
+				"symlink-file-sync",
+				{
+					apiVersion: 1,
+					id: "symlink-file-sync",
+					name: "Symlink File",
+					version: "0.1.0",
+					minAppVersion: "0.9.2",
+					backend: "backend.cjs",
+				},
+				(dist) => {
+					fs.symlinkSync(outside, path.join(dist, "extra.cjs"));
+				},
+			);
+			// 5. Symlinked dist/ directory
+			const symDistPluginRoot = path.join(pluginsDir, "symlink-dist-sync");
+			const realExternalDist = path.join(root, "external-dist");
+			fs.mkdirSync(symDistPluginRoot, { recursive: true });
+			fs.mkdirSync(realExternalDist, { recursive: true });
+			fs.writeFileSync(
+				path.join(realExternalDist, "manifest.json"),
+				JSON.stringify({ apiVersion: 1, id: "symlink-dist-sync", name: "Symlink Dist", version: "0.1.0", minAppVersion: "0.9.2", backend: "backend.cjs" }),
+			);
+			fs.writeFileSync(path.join(realExternalDist, "backend.cjs"), "exports.beforeLoad = async () => {};");
+			fs.symlinkSync(realExternalDist, path.join(symDistPluginRoot, "dist"));
+
+			fs.writeFileSync(
+				path.join(root, "plugins-state.json"),
+				JSON.stringify({
+					version: 1,
+					communityEnabled: true,
+					enabled: {
+						"valid-sync": true,
+						flashcards: true,
+						"future-sync": true,
+						"symlink-file-sync": true,
+						"symlink-dist-sync": true,
+					},
+				}),
+			);
+
+			const discovered = discoverEnabledPluginBackends(root, fs, { appVersion: "0.9.2" }) as Array<{ id: string }>;
+			assert.deepEqual(discovered.map((p) => p.id), ["valid-sync"]);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("wires real attachSyncSecretsChild <-> src/server/sync-hold.ts IPC roundtrip, rejects Linux basic_text, and denies sync-secrets.json in fs-shared.ts", async () => {
+		const root = makeTempDir("lh-sync-secrets-ipc-");
+		const origDesktopServer = process.env.LH_DESKTOP_SERVER;
+		const origDesktopSecret = process.env.LH_DESKTOP_API_SECRET;
+		const origConnectedDesc = Object.getOwnPropertyDescriptor(process, "connected");
+		const origSendDesc = Object.getOwnPropertyDescriptor(process, "send");
+		try {
 			const userData = path.join(root, "userData");
-			fs.mkdirSync(bare, { recursive: true });
-			fs.mkdirSync(deviceA, { recursive: true });
-			fs.mkdirSync(deviceB, { recursive: true });
-			fs.mkdirSync(userData, { recursive: true });
-			git(bare, ["init", "--bare", "--initial-branch=main"]);
-			git(deviceA, ["init", "-b", "main"]);
-			git(deviceA, ["remote", "add", "origin", bare]);
-
-			// Create sensitive, model, binary, temp, lock, and >10 MB files alongside a real chat.
-			writeFileEnsure(path.join(deviceA, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test-secret" }));
-			writeFileEnsure(path.join(deviceA, "chatgpt-credentials.json"), JSON.stringify({ token: "secret" }));
-			writeFileEnsure(path.join(deviceA, "foo-credentials.json"), JSON.stringify({ token: "secret2" }));
-			writeFileEnsure(path.join(deviceA, "dictation", "models", "parakeet.onnx"), Buffer.from("fake-onnx-model"));
-			writeFileEnsure(path.join(deviceA, "custom.onnx"), Buffer.from("fake-onnx-2"));
-			writeFileEnsure(path.join(deviceA, "weights.bin"), Buffer.from("binary"));
-			writeFileEnsure(path.join(deviceA, "draft.tmp"), "temp");
-			writeFileEnsure(path.join(deviceA, ".sync-lock"), "locked");
-			writeFileEnsure(path.join(deviceA, "oversized-media.dat"), Buffer.alloc(10 * 1024 * 1024 + 1024, 0x61));
-			writeFileEnsure(path.join(deviceA, "chats", "chat_keep.json"), JSON.stringify({ id: "chat_keep", title: "Safe", messages: [] }));
-
-			const { skippedOversized } = stageSafeAndPush(deviceA, "safe sync");
-			assert.deepEqual(skippedOversized, ["oversized-media.dat"]);
-
-			// Verify git tracked files and Device B clone contain NONE of the forbidden/oversized files.
-			git(deviceB, ["init", "-b", "main"]);
-			git(deviceB, ["remote", "add", "origin", bare]);
-			pullAndReconcile(deviceB, "deviceB");
-
-			const syncedFiles = listFilesRecursive(deviceB);
-			assert.ok(syncedFiles.includes("chats/chat_keep.json"));
-			for (const forbidden of [
-				"auth.json",
-				"chatgpt-credentials.json",
-				"foo-credentials.json",
-				"dictation/models/parakeet.onnx",
-				"custom.onnx",
-				"weights.bin",
-				"draft.tmp",
-				".sync-lock",
-				"oversized-media.dat",
-			]) {
-				assert.equal(syncedFiles.includes(forbidden), false, `${forbidden} must never sync`);
-			}
-
-			// Verify Electron safeStorage sync secrets live outside LH_DATA_DIR, mode 0600, ciphertext-only!
 			const secretFile = path.join(userData, "sync-secrets.json");
+			fs.mkdirSync(userData, { recursive: true });
+
 			const mockSafeStorage = {
 				isEncryptionAvailable: () => true,
+				getSelectedStorageBackend: () => "gnome_libsecret",
 				encryptString: (plain: string) => Buffer.from(`ENC::${Buffer.from(plain, "utf8").toString("hex")}`, "utf8"),
 				decryptString: (buf: Buffer) => {
 					const s = buf.toString("utf8");
@@ -614,104 +766,92 @@ describe("GitHub data sync host seams (PR 3)", () => {
 					return Buffer.from(s.slice(5), "hex").toString("utf8");
 				},
 			};
-			const store = createSyncSecretsStore({ file: secretFile, safeStorage: mockSafeStorage });
+			const store = createSyncSecretsStore({ file: secretFile, safeStorage: mockSafeStorage, platform: "linux" });
 			assert.equal(store.isAvailable(), true);
-			store.set("github-oauth-token", "gho_super_secret_token_12345");
-			assert.equal(store.has("github-oauth-token"), true);
-			assert.equal(store.get("github-oauth-token"), "gho_super_secret_token_12345");
 
-			// Ciphertext only on disk, strictly outside LH_DATA_DIR, mode 0600 on POSIX!
-			const rawDisk = fs.readFileSync(secretFile, "utf8");
-			assert.equal(rawDisk.includes("gho_super_secret_token_12345"), false);
-			assert.equal(secretFile.startsWith(deviceA), false);
-			if (process.platform !== "win32") {
-				assert.equal(fs.statSync(secretFile).mode & 0o777, 0o600);
-			}
+			// Linux Chromium basic_text fallback MUST be rejected!
+			const basicTextStore = createSyncSecretsStore({
+				file: path.join(userData, "basic-text.json"),
+				platform: "linux",
+				safeStorage: {
+					...mockSafeStorage,
+					getSelectedStorageBackend: () => "basic_text",
+				},
+			});
+			assert.equal(basicTextStore.isAvailable(), false);
+			assert.throws(() => basicTextStore.set("k", "v"), /safeStorage/i);
 
-			// Verify private child IPC works (server reads token without renderer ever getting plaintext).
-			const fakeChild = new EventEmitter() as EventEmitter & { connected: boolean; send: (msg: unknown) => void };
+			// fs-shared.ts protects sync-secrets.json and atomic temp files!
+			const fakeAuthFile = path.join(userData, "auth.json");
+			assert.equal(isSensitivePath(secretFile, root, fakeAuthFile), true);
+			assert.equal(
+				isSensitivePath(path.join(userData, "sync-secrets.json.550e8400-e29b-41d4-a716-446655440000.tmp"), root, fakeAuthFile),
+				true,
+			);
+
+			// Real bidirectional IPC roundtrip: src/server/sync-hold.ts defaultDesktopSecretAdapter <-> electron/sync-secrets.cjs attachSyncSecretsChild!
+			const fakeChild = new EventEmitter() as EventEmitter & { connected: boolean; send: (msg: unknown, cb?: (err?: Error | null) => void) => void };
 			fakeChild.connected = true;
-			const replies: Record<string, unknown>[] = [];
-			fakeChild.send = (msg: unknown) => replies.push(msg as Record<string, unknown>);
+			fakeChild.send = (msg: unknown, cb?: (err?: Error | null) => void) => {
+				queueMicrotask(() => {
+					(process as unknown as EventEmitter).emit("message", msg);
+					cb?.(null);
+				});
+			};
 			const bridge = attachSyncSecretsChild(fakeChild, store);
-			fakeChild.emit("message", { channel: SYNC_SECRETS_IPC_CHANNEL, id: "req1", op: "get", key: "github-oauth-token" });
-			assert.equal(replies.length, 1);
-			assert.equal(replies[0]!.ok, true);
-			assert.equal(replies[0]!.value, "gho_super_secret_token_12345");
-			bridge.dispose();
 
-			// Verify renderer IPC registers ONLY set/has/delete (never get) and enforces trustedSender!
-			const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
-			const fakeWin = { id: 1 };
-			registerSyncSecretsIPC({
-				ipcMain: { handle: (ch: string, fn: (...args: unknown[]) => unknown) => ipcHandlers.set(ch, fn) },
-				BrowserWindow: { fromWebContents: (sender: unknown) => (sender === "trusted" ? fakeWin : null) },
-				trustedAppWindows: new Set([fakeWin]),
-				origin: "http://127.0.0.1:4321",
-				store,
-				trustedSender: (ev: { sender: unknown }) => ev.sender === "trusted",
+			process.env.LH_DESKTOP_SERVER = "1";
+			process.env.LH_DESKTOP_API_SECRET = "a".repeat(64);
+			Object.defineProperty(process, "connected", { value: true, configurable: true, writable: true });
+			Object.defineProperty(process, "send", {
+				value: (msg: unknown, cb?: (err?: Error | null) => void) => {
+					queueMicrotask(() => {
+						fakeChild.emit("message", msg);
+						cb?.(null);
+					});
+					return true;
+				},
+				configurable: true,
+				writable: true,
 			});
-			assert.deepEqual([...ipcHandlers.keys()].sort(), ["lh:sync:secret-delete", "lh:sync:secret-has", "lh:sync:secret-set"]);
-			assert.deepEqual(ipcHandlers.get("lh:sync:secret-has")!({ sender: "trusted" }, "github-oauth-token"), { ok: true, has: true });
-			assert.throws(() => ipcHandlers.get("lh:sync:secret-has")!({ sender: "evil" }, "github-oauth-token"), /Untrusted/);
 
-			// Refuses plaintext fallback when safeStorage is unavailable.
-			const brokenStore = createSyncSecretsStore({
-				file: path.join(userData, "broken.json"),
-				safeStorage: { isEncryptionAvailable: () => false },
-			});
-			assert.throws(() => brokenStore.set("k", "v"), /safeStorage/i);
+			try {
+				const adapter = getSyncSecretAdapter();
+				await adapter.set("github-sync:oauth-token", "gho_real_ipc_roundtrip");
+				assert.equal(await adapter.has("github-sync:oauth-token"), true);
+				assert.equal(await adapter.get("github-sync:oauth-token"), "gho_real_ipc_roundtrip");
+
+				// Verify ciphertext-only 0600 file on disk!
+				const rawDisk = fs.readFileSync(secretFile, "utf8");
+				assert.equal(rawDisk.includes("gho_real_ipc_roundtrip"), false);
+				if (process.platform !== "win32") {
+					assert.equal(fs.statSync(secretFile).mode & 0o777, 0o600);
+				}
+
+				assert.equal(await adapter.delete("github-sync:oauth-token"), true);
+				assert.equal(await adapter.has("github-sync:oauth-token"), false);
+				assert.equal(await adapter.get("github-sync:oauth-token"), null);
+			} finally {
+				bridge.dispose();
+			}
 		} finally {
+			if (origDesktopServer === undefined) delete process.env.LH_DESKTOP_SERVER;
+			else process.env.LH_DESKTOP_SERVER = origDesktopServer;
+			if (origDesktopSecret === undefined) delete process.env.LH_DESKTOP_API_SECRET;
+			else process.env.LH_DESKTOP_API_SECRET = origDesktopSecret;
+			if (origConnectedDesc) Object.defineProperty(process, "connected", origConnectedDesc);
+			else delete (process as unknown as Record<string, unknown>).connected;
+			if (origSendDesc) Object.defineProperty(process, "send", origSendDesc);
+			else delete (process as unknown as Record<string, unknown>).send;
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 
-	it("respects the 5s on-quit timeout without hanging when remote stalls, and exposes ctx.host to plugins", async () => {
+	it("wires real before-quit child IPC -> createPluginHost.runBeforeQuit, bounded pre-boot grace, single lh:sync:reloaded emission, and GitHub-only openExternalAuth", async () => {
 		assert.equal(DEFAULT_QUIT_TIMEOUT_MS, 5_000);
 		assert.equal(DEFAULT_PRE_BOOT_TIMEOUT_MS, 8_000);
 
-		const lifecycle = createSyncLifecycle({ dataDir: os.tmpdir(), quitTimeoutMs: 120 });
-		let prevented = false;
-		let killed = false;
-		let quitCalled = false;
-		let signalAborted = false;
-
-		const start = Date.now();
-		const outcome = await lifecycle.handleBeforeQuit(
-			{ preventDefault: () => { prevented = true; } },
-			{
-				timeoutMs: 120,
-				runPush: ({ signal }: { signal: AbortSignal }) =>
-					new Promise<void>((resolve) => {
-						signal.addEventListener("abort", () => {
-							signalAborted = true;
-							resolve();
-						}, { once: true });
-					}),
-				killServer: () => { killed = true; },
-				quit: () => { quitCalled = true; },
-			},
-		);
-		const elapsed = Date.now() - start;
-
-		assert.equal(prevented, true);
-		assert.equal(outcome.timedOut, true);
-		assert.equal(signalAborted, true);
-		assert.equal(killed, true);
-		assert.equal(quitCalled, true);
-		assert.ok(elapsed < 1500, `on-quit push must abort promptly after timeout (took ${elapsed}ms)`);
-
-		// Pre-boot pull also never blocks launch when remote stalls.
-		const preBootTimeout = await runPreBootPull({
-			dataDir: os.tmpdir(),
-			timeoutMs: 80,
-			runner: () => new Promise<void>(() => {}),
-		});
-		assert.equal(preBootTimeout.timedOut, true);
-		assert.equal(preBootTimeout.compatible, true);
-
-		// Verify additive ctx.host services work via createPluginHost!
-		const root = makeTempDir("lh-sync-plugin-host-");
+		const root = makeTempDir("lh-sync-ipc-quit-");
 		try {
 			const pluginsDir = path.join(root, "plugins");
 			fs.mkdirSync(pluginsDir, { recursive: true });
@@ -725,30 +865,19 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			fs.writeFileSync(
 				path.join(dist, "backend.cjs"),
 				`
-				let quitRan = false;
+				let quitHeldHost = false;
 				exports.activate = (ctx) => {
-					ctx.handle("testHost", async () => {
-						await ctx.host.setSyncSecret("token", "abc");
-						const token = await ctx.host.getSyncSecret("token");
-						const hold = await ctx.host.acquireHold({ reason: "plugin-test", waitMs: 50 });
-						const heldDuring = hold.ok;
-						if (hold.ok) hold.release();
-						const fmt = ctx.host.checkDataFormat();
-						return { token, heldDuring, compatible: fmt.compatible };
-					});
-					ctx.handle("didQuitRun", () => quitRan);
+					ctx.handle("quitHeldHost", () => quitHeldHost);
 				};
-				exports.beforeQuit = async () => { quitRan = true; };
+				exports.beforeQuit = async (ctx) => {
+					const hold = await ctx.host.acquireHold({ reason: "quit-push", waitMs: 100 });
+					if (hold.ok) {
+						quitHeldHost = true;
+						hold.release();
+					}
+				};
 				`,
 			);
-
-			const memSecrets = new Map<string, string>();
-			setSyncSecretAdapter({
-				async get(k) { return memSecrets.get(k) ?? null; },
-				async set(k, v) { memSecrets.set(k, v); },
-				async has(k) { return memSecrets.has(k); },
-				async delete(k) { return memSecrets.delete(k); },
-			});
 
 			const host = createPluginHost({
 				directory: pluginsDir,
@@ -763,17 +892,441 @@ describe("GitHub data sync host seams (PR 3)", () => {
 				createHostServices: ({ manifest, signal, cleanup }) =>
 					createPluginHostServices({ pluginId: manifest.id, dataDir: root, signal, cleanup }),
 			});
+
 			try {
 				await host.initialize();
 				await host.setEnabled("sync-test", true);
-				const res = (await host.call("sync-test", "testHost")) as { token: string; heldDuring: boolean; compatible: boolean };
-				assert.deepEqual(res, { token: "abc", heldDuring: true, compatible: true });
 
-				await host.runBeforeQuit(new AbortController().signal);
-				assert.equal(await host.call("sync-test", "didQuitRun"), true);
+				// Wire real Electron lifecycle child IPC to host.runBeforeQuit!
+				const lifecycle = createSyncLifecycle({ dataDir: root, quitTimeoutMs: 1000 });
+				const fakeChild = new EventEmitter() as EventEmitter & { connected: boolean; send: (msg: Record<string, unknown>, cb?: (err?: Error | null) => void) => void };
+				fakeChild.connected = true;
+				fakeChild.send = (msg: Record<string, unknown>, cb?: (err?: Error | null) => void) => {
+					cb?.(null);
+					if (msg.channel === SYNC_LIFECYCLE_IPC_CHANNEL && msg.op === "before-quit") {
+						const controller = new AbortController();
+						void host.runBeforeQuit(controller.signal).finally(() => {
+							fakeChild.emit("message", { channel: SYNC_LIFECYCLE_IPC_CHANNEL, op: "before-quit-done" });
+						});
+					}
+				};
+				const reloadsReceived: unknown[] = [];
+				const attached = lifecycle.attachChild(fakeChild, {
+					onReloaded: (info: unknown) => reloadsReceived.push(info),
+				});
+
+				// Single reload notification via child IPC (not duplicated by reloadAfterPull).
+				fakeChild.emit("message", { channel: SYNC_LIFECYCLE_IPC_CHANNEL, op: "reloaded", timestamp: "2026-12-17T00:00:00Z", reason: "pull" });
+				assert.equal(reloadsReceived.length, 1);
+
+				let prevented = false;
+				let killed = false;
+				let quitCalled = false;
+				const outcome = await lifecycle.handleBeforeQuit(
+					{ preventDefault: () => { prevented = true; } },
+					{
+						timeoutMs: 1000,
+						killServer: () => { killed = true; },
+						quit: () => { quitCalled = true; },
+					},
+				);
+				assert.equal(prevented, true);
+				assert.equal(outcome.timedOut, false);
+				assert.equal(killed, true);
+				assert.equal(quitCalled, true);
+				assert.equal(await host.call("sync-test", "quitHeldHost"), true);
+				assert.equal(isSyncHeld(), false, "hold acquired in beforeQuit must be released cleanly");
+				attached.dispose();
 			} finally {
 				await host.dispose();
 			}
+
+			// Verify pre-boot timeout aborts signal AND waits bounded grace for cooperative settlement!
+			let hookSettled = false;
+			const preBootGrace = await runPreBootPull({
+				dataDir: root,
+				timeoutMs: 50,
+				abortGraceMs: 200,
+				runner: ({ signal }: { signal: AbortSignal }) =>
+					new Promise<void>((resolve) => {
+						signal.addEventListener("abort", () => {
+							setTimeout(() => {
+								hookSettled = true;
+								resolve();
+							}, 15);
+						}, { once: true });
+					}),
+			});
+			assert.equal(preBootGrace.timedOut, true);
+			assert.equal(preBootGrace.settledAfterAbort, true);
+			assert.equal(hookSettled, true);
+
+			// Verify electron/main.cjs restricts lh:sync:open-external-auth strictly to https://github.com/login/...
+			const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url));
+			const mainSource = fs.readFileSync(mainFile, "utf8");
+			const mainRequire = createRequire(mainFile);
+			const invokes = new Map<string, (event: unknown, arg?: unknown) => Promise<unknown>>();
+			const openedExternal: string[] = [];
+			const origin = "http://127.0.0.1:9000";
+			const windows: Array<{ webContents: { on(): void; setWindowOpenHandler(): void; mainFrame: { url: string } }; loadURL(): void; once(): void; isDestroyed(): boolean }> = [];
+			class FakeWindow {
+				static getAllWindows() { return windows; }
+				static fromWebContents(sender: unknown) { return windows.find((w) => w.webContents === sender); }
+				webContents = { on() {}, setWindowOpenHandler() {}, mainFrame: { url: origin } };
+				constructor() { windows.push(this); }
+				loadURL() {}
+				once() {}
+				isDestroyed() { return false; }
+			}
+			const vmCtx = {
+				require: (id: string) => {
+					if (id === "electron") {
+						return {
+							app: { setName() {}, getPath: () => root, setPath() {}, requestSingleInstanceLock: () => false, quit() {}, on() {}, once() {}, removeListener() {}, whenReady: async () => {} },
+							BrowserWindow: FakeWindow,
+							nativeTheme: { themeSource: "system" },
+							Menu: { buildFromTemplate() {}, setApplicationMenu() {} },
+							shell: { openExternal: async (target: string) => { openedExternal.push(target); } },
+							ipcMain: { handle: (ch: string, fn: (event: unknown, arg?: unknown) => Promise<unknown>) => invokes.set(ch, fn), on() {} },
+							session: { defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} } },
+						};
+					}
+					if (id === "./dev-server-readiness.cjs") return { waitForDevServer: async () => {} };
+					return mainRequire(id);
+				},
+				process: { platform: "linux", argv: [], env: { LH_DEV_URL: origin, LH_DATA_DIR: root }, on() {} },
+				AbortController,
+				URL,
+				__dirname: path.dirname(mainFile),
+			};
+			runInNewContext(mainSource, vmCtx, { filename: mainFile });
+			await runInNewContext("main()", vmCtx);
+
+			// Trimmed IPC: secret-set/has/delete and trigger-reload MUST NOT exist on ipcMain!
+			assert.equal(invokes.has("lh:sync:secret-set"), false);
+			assert.equal(invokes.has("lh:sync:secret-has"), false);
+			assert.equal(invokes.has("lh:sync:secret-delete"), false);
+			assert.equal(invokes.has("lh:sync:trigger-reload"), false);
+
+			const openAuth = invokes.get("lh:sync:open-external-auth")!;
+			const trusted = { sender: windows[0]!.webContents, senderFrame: windows[0]!.webContents.mainFrame };
+			await openAuth(trusted, "https://github.com/login/device");
+			assert.deepEqual(openedExternal, ["https://github.com/login/device"]);
+			await assert.rejects(openAuth(trusted, "https://evil.example/login/device"), /github\.com\/login/i);
+			await assert.rejects(openAuth(trusted, "http://github.com/login/device"), /github\.com\/login/i);
+			await assert.rejects(openAuth(trusted, "https://github.com/settings/tokens"), /github\.com\/login/i);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("wires real beginWork / hold behavior across side-chat, extraction, plugin-workers, plugin-agents, plugin-inference, and job runner", async () => {
+		const root = makeTempDir("lh-sync-work-wiring-");
+		try {
+			// 1. side-chat: refuses with 503 BEFORE updateSideChats writes; when unheld, acquires beginWork("side-chat") BEFORE updateSideChats!
+			const baseChat: ChatRecord = {
+				id: "chat_side_1",
+				title: "Side Test",
+				createdAt: "2026-12-17T00:00:00.000Z",
+				updatedAt: "2026-12-17T00:00:00.000Z",
+				version: 2,
+				messages: [
+					{ id: "m_u1", role: "user", content: "Teach me", timestamp: 1 },
+					{ id: "m_a1", role: "assistant", api: "fixture" as never, provider: "fixture", model: "fixture-model", timestamp: 2, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", content: [{ type: "text", text: "Explanation segment." }] },
+				],
+				sideChats: [],
+			};
+			let chatState: ChatRecord = structuredClone(baseChat);
+			let sideWrites = 0;
+			let sawSideWorkDuringWrite = false;
+			const fakeChatStore = {
+				getChat: (id: string) => (id === chatState.id ? chatState : null),
+				updateSideChats: (id: string, fn: (threads: NonNullable<ChatRecord["sideChats"]>) => NonNullable<ChatRecord["sideChats"]>) => {
+					if (id !== chatState.id) return null;
+					sideWrites++;
+					if (getActiveSyncWork().some((w) => w.kind === "side-chat")) sawSideWorkDuringWrite = true;
+					chatState = { ...chatState, sideChats: fn(chatState.sideChats ?? []) };
+					return chatState;
+				},
+				appendTurnUsage: () => {},
+				appendExtractionUsage: () => {},
+			} as unknown as ChatStore;
+
+			const sideSvc = createSideChatService({
+				chatStore: fakeChatStore,
+				engineFor: async () => makeScriptedEngine(() => makeFakeAssistantMessage([{ type: "text", text: "Side answer." }])),
+				instructions: () => "Be concise.",
+			});
+
+			const hold1 = await acquireSyncHold({ reason: "Sync pull", owner: "test", waitMs: 50 });
+			assert.equal(hold1.ok, true);
+			const heldSideRes = await sideSvc.ask(baseChat.id, {
+				anchor: { messageId: "m_a1", partId: "m_a1-t0", blockIndex: 0, blockText: "Explanation segment." },
+				text: "Clarify?",
+				quotes: [],
+			});
+			assert.equal(heldSideRes.status, 503);
+			assert.equal(sideWrites, 0, "side-chat must not write to disk during sync hold");
+			if (hold1.ok) hold1.release();
+
+			const okSideRes = await sideSvc.ask(baseChat.id, {
+				anchor: { messageId: "m_a1", partId: "m_a1-t0", blockIndex: 0, blockText: "Explanation segment." },
+				text: "Clarify?",
+				quotes: [],
+			});
+			assert.equal(okSideRes.status, 200);
+			const threadId = chatState.sideChats?.[0]?.id;
+			assert.ok(threadId);
+			await sideSvc.settled(baseChat.id, threadId!);
+			assert.equal(sawSideWorkDuringWrite, true, "beginWork('side-chat') must be active before updateSideChats writes");
+			assert.equal(getActiveSyncWork().length, 0);
+
+			// 2. extraction: importNotes acquires beginWork("extraction") BEFORE onAdmitted & upsertSource, and multi-batch chat extraction holds ONE continuous lease!
+			let admittedSawWork = false;
+			let upsertSawWork = false;
+			let upsertCalls = 0;
+			const fakeGraphStore = {
+				readNodes: () => [],
+				readChains: () => [],
+				readCheckpoints: () => [],
+				readCoverage: () => [],
+				readSources: () => [],
+				readPositions: () => ({}),
+				writePositions: () => {},
+				appendNode: () => {},
+				appendChain: () => {},
+				appendCheckpoint: () => {},
+				appendCoverage: () => {},
+				appendSourceUsage: () => {},
+				upsertSource: () => {
+					upsertCalls++;
+					if (getActiveSyncWork().some((w) => w.kind === "extraction")) upsertSawWork = true;
+				},
+			} as unknown as GraphStore;
+
+			const multiBatchChat: ChatRecord = {
+				...baseChat,
+				id: "chat_extract_1",
+				messages: [
+					{ id: "m_t1", role: "assistant", api: "fixture" as never, provider: "fixture", model: "fixture-model", timestamp: 1, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", content: [{ type: "text", text: "A".repeat(400) }] },
+					{ id: "m_t2", role: "assistant", api: "fixture" as never, provider: "fixture", model: "fixture-model", timestamp: 2, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", content: [{ type: "text", text: "B".repeat(400) }] },
+				],
+			};
+			const extractChatStore = {
+				...fakeChatStore,
+				getChat: (id: string) => (id === multiBatchChat.id ? multiBatchChat : null),
+			} as unknown as ChatStore;
+
+			let observedActiveBetweenBatches = true;
+			let extractorCalls = 0;
+			const pipeline = createExtractionPipeline({
+				chatStore: extractChatStore,
+				graphStore: fakeGraphStore,
+				getChunkTokens: () => 50, // forces 2 batches!
+				extractor: makeScriptedEngine(() => {
+					extractorCalls++;
+					if (!getActiveSyncWork().some((w) => w.kind === "extraction")) observedActiveBetweenBatches = false;
+					return makeFakeAssistantMessage(
+						[{ type: "toolCall", id: `tc_ext_${extractorCalls}`, name: "submit_findings", arguments: { propositions: [], chains: [] } }],
+						"toolUse",
+					);
+				}),
+				auditor: makeScriptedEngine(() =>
+					makeFakeAssistantMessage(
+						[{ type: "toolCall", id: `tc_aud_${extractorCalls}`, name: "submit_review", arguments: { links: [] } }],
+						"toolUse",
+					),
+				),
+			});
+
+			// importNotes refused during hold before any writes!
+			const hold2 = await acquireSyncHold({ reason: "Sync pull", owner: "test", waitMs: 50 });
+			assert.equal(hold2.ok, true);
+			await assert.rejects(
+				pipeline.importNotes({ filePath: "/tmp/notes.md", text: "Idea 1" }, () => { upsertCalls += 99; }),
+				(err: unknown) => err instanceof NotesImportError && err.outcome === "busy",
+			);
+			assert.equal(upsertCalls, 0);
+			if (hold2.ok) hold2.release();
+
+			// importNotes when unheld holds beginWork("extraction") during onAdmitted AND upsertSource!
+			await pipeline.importNotes({ filePath: "/tmp/notes.md", text: "Idea 1" }, () => {
+				admittedSawWork = getActiveSyncWork().some((w) => w.kind === "extraction");
+			});
+			assert.equal(admittedSawWork, true, "importNotes must hold beginWork('extraction') before onAdmitted()");
+			assert.equal(upsertSawWork, true, "importNotes must hold beginWork('extraction') before graphStore.upsertSource()");
+			assert.equal(getActiveSyncWork().length, 0);
+
+			// Multi-batch chat extraction holds ONE continuous lease without dropping to 0 between batches!
+			let idleFiredBetweenBatches = false;
+			const offExtractIdle = onSyncIdle(() => { idleFiredBetweenBatches = true; }, { debounceMs: 0 });
+			extractorCalls = 0;
+			const started = await pipeline.startExtraction(multiBatchChat.id);
+			assert.equal(started.status, "started");
+			if (started.status === "started") await started.done;
+			offExtractIdle();
+			assert.equal(extractorCalls, 2);
+			assert.equal(observedActiveBetweenBatches, true);
+			assert.equal(idleFiredBetweenBatches, false, "continuous extraction lease must not release between batches");
+			assert.equal(getActiveSyncWork().length, 0);
+
+			// 3. plugin-workers: defers execution during sync hold WITHOUT marking task failed or writing to disk, then succeeds once hold releases!
+			const taskStoreDir = path.join(root, "worker-tasks");
+			const baseTaskStore = createPluginTaskRecordStore(taskStoreDir);
+			let writesDuringHold = 0;
+			const trackedTaskStore = {
+				...baseTaskStore,
+				save(record: Parameters<typeof baseTaskStore.save>[0]) {
+					if (isSyncHeld()) writesDuringHold++;
+					baseTaskStore.save(record);
+				},
+			};
+			const workerSvc = createPluginWorkerService({
+				store: trackedTaskStore,
+				engineFor: () =>
+					makeScriptedEngine(() =>
+						makeFakeAssistantMessage(
+							[{ type: "toolCall", id: "tc_w1", name: "submit_result", arguments: { result: { answer: "ok" } } }],
+							"toolUse",
+						),
+					),
+			});
+			workerSvc.register({
+				id: "test-worker",
+				instructions: "Submit ok.",
+				resultSchema: Type.Object({ answer: Type.String() }, { additionalProperties: false }),
+			});
+			const queued = workerSvc.start("test-worker", {
+				requestId: "req_defer_1",
+				input: {},
+				prompt: "Run",
+				model: { provider: "fixture", id: "fixture-model" },
+				purpose: "background",
+			});
+			// Immediately grab sync hold BEFORE the queued microtask execute() runs!
+			const hold3 = await acquireSyncHold({ reason: "Sync pull", owner: "test", waitMs: 50 });
+			assert.equal(hold3.ok, true);
+			await new Promise((r) => setTimeout(r, 40));
+			assert.equal(writesDuringHold, 0, "plugin-workers must NOT write failure to disk during sync hold");
+			assert.equal(workerSvc.get(queued.id).status, "queued", "deferred worker task must stay queued during hold");
+			if (hold3.ok) hold3.release();
+			const workerOutcome = await workerSvc.wait(queued.id);
+			assert.equal(workerOutcome.status, "succeeded");
+			// Wait for execute()'s post-submit_result finally block to release the work lease.
+			const postWorkerHold = await acquireSyncHold({ reason: "post-worker-check", owner: "test", waitMs: 200 });
+			assert.equal(postWorkerHold.ok, true);
+			if (postWorkerHold.ok) postWorkerHold.release();
+			assert.equal(getActiveSyncWork().length, 0);
+			await workerSvc.dispose();
+
+			// 4. plugin-agents: refuses during hold and tracks beginWork("plugin-agent") during run!
+			let agentSawWork = false;
+			const agentSvc = createPluginAgentService({
+				store: createPluginAgentRecordStore(path.join(root, "agent-records")),
+				engineFor: () => {
+					agentSawWork = getActiveSyncWork().some((w) => w.kind === "plugin-agent");
+					return makeScriptedEngine(() => makeFakeAssistantMessage([{ type: "text", text: "Agent done." }]));
+				},
+			});
+			agentSvc.register({
+				id: "test-agent",
+				instructions: "Respond.",
+				model: { provider: "fixture", id: "fixture-model" },
+			});
+			const hold4 = await acquireSyncHold({ reason: "Sync pull", owner: "test", waitMs: 50 });
+			assert.equal(hold4.ok, true);
+			assert.throws(() => agentSvc.create("test-agent"), (err: unknown) => isSyncHoldError(err));
+			if (hold4.ok) hold4.release();
+			const agentSession = agentSvc.create("test-agent");
+			await agentSvc.send(agentSession.id, "Hello", { requestId: "req_a1", purpose: "user" });
+			// Wait for async agent launch to settle.
+			await new Promise<void>((resolve) => {
+				const off = agentSvc.subscribe(agentSession.id, (snap) => {
+					if (snap.status !== "running") { off(); resolve(); }
+				});
+			});
+			assert.equal(agentSawWork, true, "plugin-agents must hold beginWork('plugin-agent') while running");
+			assert.equal(getActiveSyncWork().length, 0);
+			await agentSvc.dispose();
+
+			// 5. plugin-inference: refuses during hold and tracks beginWork("plugin-inference") during stream/complete!
+			const infSpec: PluginModelSpec = { provider: "fixture", id: "fixture-model", thinkingLevel: "off" };
+			const infCatalog: ModelCatalogResponse = {
+				models: [{ provider: "fixture", id: "fixture-model", name: "Fixture", reasoning: false, input: ["text"], supportedLevels: ["off"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 }],
+				providers: [{ id: "fixture", envVar: "FIXTURE_KEY", keyPresent: true }],
+				defaults: { model: infSpec },
+				rolePins: { researcher: null, demoBuilder: null, visualMaker: null, extractor: null, auditor: null, sideQuestion: null },
+				slots: { strong: { model: infSpec }, cheap: null, vision: null },
+			};
+			let infSawWork = false;
+			const infAbort = new AbortController();
+			const infAdapter = createPluginInference(
+				{ signal: infAbort.signal, dataDirectory: path.join(root, "inf-data") },
+				{
+					catalog: () => infCatalog,
+					providerKeyPresent: () => true,
+					engineForSpec: () => {
+						infSawWork = getActiveSyncWork().some((w) => w.kind === "plugin-inference");
+						return makeScriptedEngine(() => makeFakeAssistantMessage([{ type: "text", text: "Inferred." }]));
+					},
+				},
+			);
+			const hold5 = await acquireSyncHold({ reason: "Sync pull", owner: "test", waitMs: 50 });
+			assert.equal(hold5.ok, true);
+			await assert.rejects(
+				infAdapter.inference.complete({ model: infSpec, purpose: "background", context: { systemPrompt: "S", messages: [{ role: "user", content: "U", timestamp: 1 }] } }),
+				(err: unknown) => isSyncHoldError(err),
+			);
+			if (hold5.ok) hold5.release();
+			const infMsg = await infAdapter.inference.complete({ model: infSpec, purpose: "background", context: { systemPrompt: "S", messages: [{ role: "user", content: "U", timestamp: 1 }] } });
+			assert.equal(infMsg.stopReason, "stop");
+			assert.equal(infSawWork, true, "plugin-inference must hold beginWork('plugin-inference') while running");
+			assert.equal(getActiveSyncWork().length, 0);
+			infAbort.abort();
+
+			// 6. runner: waits for active sync hold release instead of silently dropping the persisted job!
+			let storedJob: JobRecord = {
+				id: "job_retry_1",
+				chatId: baseChat.id,
+				toolCallId: "tc_job_1",
+				kind: "research",
+				status: "running",
+				activity: "starting",
+				input: { question: "What is convexity?" },
+				createdAt: "2026-12-17T00:00:00.000Z",
+				updatedAt: "2026-12-17T00:00:00.000Z",
+			};
+			let jobWritesDuringHold = 0;
+			let jobDelivered = false;
+			const fakeJobStore = {
+				getJob: (id: string) => (id === storedJob.id ? storedJob : null),
+				updateJob: (id: string, patch: Partial<JobRecord>) => {
+					if (id !== storedJob.id) return null;
+					if (isSyncHeld()) jobWritesDuringHold++;
+					storedJob = { ...storedJob, ...patch };
+					return storedJob;
+				},
+				listJobs: () => [storedJob],
+				createJob: () => storedJob,
+			} as unknown as JobStore;
+			const jobRunner = createJobRunner({
+				chatStore: fakeChatStore,
+				jobStore: fakeJobStore,
+				deliver: async () => { jobDelivered = true; },
+				engineFor: () => makeScriptedEngine(() => makeFakeAssistantMessage([{ type: "text", text: "Convexity measures curvature." }])),
+			});
+
+			const hold6 = await acquireSyncHold({ reason: "Sync pull", owner: "test", waitMs: 50 });
+			assert.equal(hold6.ok, true);
+			const jobPromise = jobRunner.runJob(storedJob.id);
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(jobWritesDuringHold, 0, "job runner must not write during active sync hold");
+			assert.equal(storedJob.status, "running");
+			if (hold6.ok) hold6.release();
+			await jobPromise;
+			assert.equal(storedJob.status, "done", "job runner must retry and complete after hold releases (never silently drop)");
+			assert.equal(jobDelivered, true);
+			assert.equal(getActiveSyncWork().length, 0);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
 		}

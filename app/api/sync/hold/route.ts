@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import {
 	acquireSyncHold,
 	apiRequestRefusal,
-	forceReleaseSyncHold,
+	getSyncHold,
 	getSyncHoldStatus,
 	releaseSyncHold,
 } from "@/src/server";
@@ -61,20 +61,26 @@ export async function POST(request: Request): Promise<NextResponse> {
 	}
 
 	if (action === "release") {
-		if (typeof body.token !== "string" || !body.token.trim()) {
-			return NextResponse.json({ error: "token is required to release a hold" }, { status: 400, headers: NO_STORE });
+		if (typeof body.token === "string" && body.token.trim()) {
+			const released = releaseSyncHold(body.token);
+			return NextResponse.json({ ok: released, released }, { status: released ? 200 : 404, headers: NO_STORE });
 		}
-		const released = releaseSyncHold(body.token);
-		return NextResponse.json({ ok: released, released }, { status: released ? 200 : 404, headers: NO_STORE });
-	}
-
-	if (action === "force-release") {
-		const released = forceReleaseSyncHold();
-		return NextResponse.json({ ok: true, released }, { status: 200, headers: NO_STORE });
+		if (body.force === true && typeof body.owner === "string" && body.owner.trim()) {
+			const active = getSyncHold();
+			if (!active) {
+				return NextResponse.json({ ok: false, released: false, error: "No active sync hold" }, { status: 404, headers: NO_STORE });
+			}
+			if (active.owner !== body.owner.trim()) {
+				return NextResponse.json({ ok: false, released: false, error: "Only the active hold owner may force-release" }, { status: 403, headers: NO_STORE });
+			}
+			const released = releaseSyncHold(active.token);
+			return NextResponse.json({ ok: released, released }, { status: released ? 200 : 404, headers: NO_STORE });
+		}
+		return NextResponse.json({ error: "token is required to release a hold" }, { status: 400, headers: NO_STORE });
 	}
 
 	return NextResponse.json(
-		{ error: "Unsupported action; expected 'acquire', 'release', or 'force-release'" },
+		{ error: "Unsupported action; expected 'acquire' or 'release'" },
 		{ status: 400, headers: NO_STORE },
 	);
 }

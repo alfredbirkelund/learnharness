@@ -1438,6 +1438,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 			const active = [...packages.values()].filter(pkg => pkg.info.enabled && pkg.activation?.ready && typeof pkg.backend?.beforeQuit === "function");
 			for (const pkg of active) {
 				if (signal.aborted) break;
+				const cleanups: PluginCleanup[] = [];
 				try {
 					const dataDirectory = safePluginDataDirectory(directory, pkg.info.id, coreData, true)!;
 					const hostServices = deps.createHostServices?.({
@@ -1445,7 +1446,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 						directory: pkg.directory,
 						dataDirectory,
 						signal,
-						cleanup: () => {},
+						cleanup: (fn) => { cleanups.push(fn); },
 					});
 					const lifecycleCtx: PluginLifecycleContext = createLifecycleContext
 						? createLifecycleContext({ id: pkg.info.id, directory: pkg.directory, dataDirectory, signal })
@@ -1454,6 +1455,7 @@ export function createPluginHost(deps: PluginHostDependencies) {
 								directory: pkg.directory,
 								dataDirectory,
 								signal,
+								...(hostServices ? { host: hostServices } : {}),
 								checkDataFormat: (dir?: string) => {
 									if (!hostServices) throw new Error("Host data-format check unavailable");
 									return hostServices.checkDataFormat(dir);
@@ -1466,6 +1468,10 @@ export function createPluginHost(deps: PluginHostDependencies) {
 					await pkg.backend!.beforeQuit!(lifecycleCtx);
 				} catch (error) {
 					console.error(`[plugins] beforeQuit failed for ${pkg.info.id}:`, error);
+				} finally {
+					for (const fn of cleanups.splice(0).reverse()) {
+						try { await fn(); } catch { /* isolate quit cleanup */ }
+					}
 				}
 			}
 		},

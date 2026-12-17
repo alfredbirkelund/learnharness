@@ -133,6 +133,7 @@ export interface SyncHoldRegistry {
 	releaseSyncHold(token: string): boolean;
 	forceReleaseSyncHold(): boolean;
 	onSyncIdle(cb: () => void, options?: OnSyncIdleOptions): () => void;
+	onSyncHoldReleased(cb: () => void): () => void;
 	resetForTest(): void;
 }
 
@@ -142,6 +143,7 @@ export function createSyncHoldRegistry(options?: { emitEvents?: boolean }): Sync
 	let hold: SyncHoldInfo | null = null;
 	const idleListeners = new Set<IdleListenerEntry>();
 	const drainWaiters = new Set<() => void>();
+	const holdReleaseListeners = new Set<() => void>();
 	let nextAutoId = 1;
 
 	function listActiveWork(): ActiveSyncWork[] {
@@ -181,6 +183,16 @@ export function createSyncHoldRegistry(options?: { emitEvents?: boolean }): Sync
 				wake();
 			} catch {
 				/* isolate waiter notifications */
+			}
+		}
+	}
+
+	function notifyHoldReleaseListeners(): void {
+		for (const listener of [...holdReleaseListeners]) {
+			try {
+				listener();
+			} catch {
+				/* isolate release listeners */
 			}
 		}
 	}
@@ -250,6 +262,7 @@ export function createSyncHoldRegistry(options?: { emitEvents?: boolean }): Sync
 		// Releasing a hold MUST NOT schedule onSyncIdle callbacks.
 		emitHoldChanged();
 		notifyDrainWaiters();
+		notifyHoldReleaseListeners();
 		return true;
 	}
 
@@ -258,6 +271,7 @@ export function createSyncHoldRegistry(options?: { emitEvents?: boolean }): Sync
 		hold = null;
 		emitHoldChanged();
 		notifyDrainWaiters();
+		notifyHoldReleaseListeners();
 		return true;
 	}
 
@@ -349,12 +363,20 @@ export function createSyncHoldRegistry(options?: { emitEvents?: boolean }): Sync
 		};
 	}
 
+	function onSyncHoldReleased(cb: () => void): () => void {
+		holdReleaseListeners.add(cb);
+		return () => {
+			holdReleaseListeners.delete(cb);
+		};
+	}
+
 	function resetForTest(): void {
 		clearIdleTimers();
 		work.clear();
 		hold = null;
 		idleListeners.clear();
 		drainWaiters.clear();
+		holdReleaseListeners.clear();
 	}
 
 	return {
@@ -368,6 +390,7 @@ export function createSyncHoldRegistry(options?: { emitEvents?: boolean }): Sync
 		releaseSyncHold,
 		forceReleaseSyncHold,
 		onSyncIdle,
+		onSyncHoldReleased,
 		resetForTest,
 	};
 }
@@ -419,6 +442,10 @@ export function forceReleaseSyncHold(): boolean {
 
 export function onSyncIdle(cb: () => void, options?: OnSyncIdleOptions): () => void {
 	return globalRegistry().onSyncIdle(cb, options);
+}
+
+export function onSyncHoldReleased(cb: () => void): () => void {
+	return globalRegistry().onSyncHoldReleased(cb);
 }
 
 export function resetSyncHoldForTest(): void {

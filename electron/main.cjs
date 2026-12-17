@@ -32,7 +32,7 @@ const { createChatGPT, fileStore } = require("./chatgpt.cjs");
 const { attachChatGPTChild, trustedSender, chatGPTControl } = require("./chatgpt-ipc.cjs");
 const { createSubscriptions, loadSubscriptionSDK } = require("./subscriptions.cjs");
 const { attachSubscriptionChild, subscriptionControl } = require("./subscription-ipc.cjs");
-const { createSyncSecretsStore, attachSyncSecretsChild, registerSyncSecretsIPC } = require("./sync-secrets.cjs");
+const { createSyncSecretsStore, attachSyncSecretsChild } = require("./sync-secrets.cjs");
 const { createSyncLifecycle } = require("./sync-lifecycle.cjs");
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
 const { repointDesktopEntries } = require("./desktop-entry.cjs");
@@ -245,6 +245,9 @@ function startServer(port) {
 					LH_AUTH_FILE: AUTH_FILE(),
 					LH_DESKTOP_SERVER: "1",
 					LH_DESKTOP_API_SECRET: desktopAPISecret,
+					...(syncLifecycle?.status()?.compatible === false
+						? { LH_SYNC_INCOMPATIBLE_SCHEMA: syncLifecycle.status().startupWarning || "Newer data format detected" }
+						: {}),
 				},
 				stdio: ["ignore", "pipe", "pipe", "ipc"],
 			},
@@ -552,6 +555,15 @@ function checkForUpdates({ manual = false } = {}) {
 }
 
 function installUpdateNow() {
+	// Best-effort bounded quit push before stopping the server for Squirrel/NSIS/AppImage swap.
+	if (syncLifecycle && serverProcess?.connected && syncLifecycle.status().compatible !== false) {
+		void syncLifecycle.handleBeforeQuit(null, {
+			timeoutMs: 5000,
+			killServer,
+			quit: () => autoUpdater?.quitAndInstall(),
+		});
+		return;
+	}
 	// Kill the server BEFORE the quit-and-install (see block comment).
 	try {
 		killServer();
@@ -715,7 +727,7 @@ async function main() {
 
 	// The child must not outlive us — cover every quit path.
 	app.on("before-quit", (event) => {
-		if (syncLifecycle && serverProcess?.connected) {
+		if (syncLifecycle && serverProcess?.connected && syncLifecycle.status().compatible !== false) {
 			syncLifecycle.handleBeforeQuit(event, {
 				timeoutMs: 5000,
 				killServer,
@@ -747,7 +759,12 @@ async function main() {
 		quitTimeoutMs: 5000,
 	});
 	if (!process.env.LH_DEV_URL) {
-		await syncLifecycle.runPreBootPull({ dataDir: DATA_DIR(), timeoutMs: 8000 });
+		const preBoot = await syncLifecycle.runPreBootPull({ dataDir: DATA_DIR(), timeoutMs: 8000 });
+		if (!preBoot.compatible) {
+			log(`sync pre-boot blocked destructive writes: ${preBoot.startupWarning}`);
+		} else if (preBoot.timedOut || preBoot.errors.length > 0) {
+			log(`sync pre-boot completed with notices: ${preBoot.errors.join("; ")}`);
+		}
 	}
 	appearance = readAppearance(dataDir);
 	nativeTheme.themeSource = themeSourceFor(appearance.mode);
@@ -809,14 +826,6 @@ async function main() {
 	}
 
 	registerUIPreferences({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, profile: app.getPath("userData") });
-	registerSyncSecretsIPC({
-		ipcMain,
-		BrowserWindow,
-		trustedAppWindows,
-		origin: new URL(url).origin,
-		store: syncSecrets,
-		trustedSender,
-	});
 	ipcMain.handle("lh:sync:status", (event) => {
 		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) {
 			throw new Error("Untrusted desktop sync request.");
@@ -826,26 +835,22 @@ async function main() {
 			...(syncLifecycle?.status() ?? {}),
 		};
 	});
-	ipcMain.handle("lh:sync:trigger-reload", async (event, options) => {
-		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) {
-			throw new Error("Untrusted desktop sync request.");
-		}
-		return syncLifecycle.reloadAfterPull({
-			dataDir,
-			serverUrl: url,
-			desktopAPISecret,
-			windows: BrowserWindow.getAllWindows(),
-			reason: typeof options?.reason === "string" ? options.reason : "manual-reload",
-			changedFiles: Array.isArray(options?.changedFiles) ? options.changedFiles.filter((f) => typeof f === "string") : undefined,
-		});
-	});
 	ipcMain.handle("lh:sync:open-external-auth", async (event, targetUrl) => {
 		if (!trustedAppWindows.has(BrowserWindow.fromWebContents(event.sender)) || !trustedSender(event, new URL(url).origin, BrowserWindow)) {
 			throw new Error("Untrusted desktop sync request.");
 		}
 		if (typeof targetUrl !== "string") throw new Error("Invalid auth URL.");
 		const parsed = new URL(targetUrl);
-		if (parsed.protocol !== "https:") throw new Error("Sync auth URL must use https.");
+		if (
+			parsed.protocol !== "https:" ||
+			parsed.hostname !== "github.com" ||
+			parsed.port !== "" ||
+			parsed.username !== "" ||
+			parsed.password !== "" ||
+			(parsed.pathname !== "/login/device" && !parsed.pathname.startsWith("/login/"))
+		) {
+			throw new Error("Sync auth URL must target https://github.com/login/...");
+		}
 		openExternalLink(parsed.toString());
 		return { ok: true };
 	});

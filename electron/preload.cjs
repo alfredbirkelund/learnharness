@@ -96,10 +96,6 @@ contextBridge.exposeInMainWorld("lh", {
 	},
 	sync: {
 		status: () => ipcRenderer.invoke("lh:sync:status"),
-		setToken: (key, value) => ipcRenderer.invoke("lh:sync:secret-set", key, value),
-		hasToken: (key) => ipcRenderer.invoke("lh:sync:secret-has", key),
-		clearToken: (key) => ipcRenderer.invoke("lh:sync:secret-delete", key),
-		triggerReload: (options) => ipcRenderer.invoke("lh:sync:trigger-reload", options),
 		openExternalAuth: (targetUrl) => ipcRenderer.invoke("lh:sync:open-external-auth", targetUrl),
 		onReloaded: (cb) => {
 			const listener = (_event, info) => cb(info);

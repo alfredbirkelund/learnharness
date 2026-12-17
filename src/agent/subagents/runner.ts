@@ -22,7 +22,7 @@ import {
 	type VisualToolInput,
 } from "../../core/contracts.ts";
 import { isJobLive, registerJobAbort, unregisterJobAbort } from "./aborts.ts";
-import { beginWork, isSyncHeld } from "../../core/sync-hold.ts";
+import { beginWork, isSyncHeld, isSyncHoldError, onSyncHoldReleased } from "../../core/sync-hold.ts";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -195,13 +195,35 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		pdf: (jobId, engine, input, loop) => runPdfJob(jobId, engine, input, loop),
 	};
 
+	async function waitForSyncHoldRelease(): Promise<void> {
+		while (isSyncHeld()) {
+			await new Promise<void>((resolve) => {
+				const off = onSyncHoldReleased(() => {
+					off();
+					resolve();
+				});
+				if (!isSyncHeld()) {
+					off();
+					resolve();
+				}
+			});
+		}
+	}
+
 	async function runJob(jobId: string, input?: JobToolInput): Promise<void> {
-		if (isSyncHeld()) return;
 		let releaseWork: (() => void) | undefined;
-		try {
-			releaseWork = beginWork("job", jobId);
-		} catch {
-			return;
+		while (!releaseWork) {
+			if (isSyncHeld()) {
+				await waitForSyncHoldRelease();
+			}
+			const job = jobStore.getJob(jobId);
+			if (!job || job.status !== "running") return;
+			try {
+				releaseWork = beginWork("job", jobId);
+			} catch (err) {
+				if (isSyncHoldError(err)) continue;
+				throw err;
+			}
 		}
 		try {
 			await runJobUnderWorkLease(jobId, input);

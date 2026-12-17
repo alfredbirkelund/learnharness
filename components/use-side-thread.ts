@@ -174,6 +174,7 @@ export function useSideThread(chatId: string, messages: readonly LhMessage[], ge
 	useEffect(() => { void refresh(); return () => { invalidateRestore(); refreshDeferred.current = false; refreshSerial.current++; detach(); }; }, [refresh, invalidateRestore, detach]);
 	useServerEvent("side-chats-changed", (event) => { if (event.chatId === chatId) void refresh(); });
 	useServerEvent("record-changed", (event) => { if (event.chatId === chatId) void refresh(); });
+	useServerEvent("sync-reloaded", () => { void refresh(); });
 	useServerResync(() => { void refresh(); });
 
 	const currentConnection = useCallback((token: number) => chatRef.current === chatId && token === connection.current?.token && !connection.current.controller.signal.aborted, [chatId]);

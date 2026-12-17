@@ -20,6 +20,7 @@ import {
 	getSyncHoldStatus,
 	isSyncHeld,
 	isSyncHoldError,
+	onSyncHoldReleased,
 	onSyncIdle,
 	releaseSyncHold,
 	resetSyncHoldForTest,
@@ -50,6 +51,7 @@ export {
 	getSyncHoldStatus,
 	isSyncHeld,
 	isSyncHoldError,
+	onSyncHoldReleased,
 	onSyncIdle,
 	releaseSyncHold,
 	resetSyncHoldForTest,
@@ -86,7 +88,6 @@ interface SyncBridgeGlobal {
 	__lhSyncSecretAdapterOverride?: SyncSecretAdapter | null;
 	__lhSyncIpcPending?: Map<string, PendingIpcRequest>;
 	__lhSyncIpcListenerAttached?: boolean;
-	__lhSyncReloadHooks?: Set<() => void | Promise<void>>;
 }
 
 function bridgeGlobal(): SyncBridgeGlobal {
@@ -179,14 +180,30 @@ export function getSyncSecretAdapter(): SyncSecretAdapter {
 	return bridgeGlobal().__lhSyncSecretAdapterOverride ?? defaultDesktopSecretAdapter;
 }
 
-/** Register an optional server-side hook invoked after a schema-verified sync pull reload. */
-export function registerSyncReloadHook(hook: () => void | Promise<void>): () => void {
-	const g = bridgeGlobal();
-	const hooks = (g.__lhSyncReloadHooks ??= new Set());
-	hooks.add(hook);
-	return () => {
-		hooks.delete(hook);
-	};
+/**
+ * Startup data-format check and stamp for server boot (`instrumentation.ts`).
+ * Stamps/upgrades `data-format.json` only when compatible; when incompatible
+ * (or flagged by Electron pre-boot), refuses to stamp and takes a protective
+ * read-only sync hold so destructive writes cannot clobber newer-schema data.
+ */
+export async function ensureServerDataFormat(
+	dataDir: string = PATHS.data,
+): Promise<{ compatible: boolean; written: boolean; message?: string }> {
+	const check = checkDataFormatCompatibility(dataDir);
+	const preBootReason = process.env.LH_SYNC_INCOMPATIBLE_SCHEMA?.trim();
+	if (!check.compatible || preBootReason) {
+		const reason = check.message ?? preBootReason ?? "Data directory uses a newer schema version than this app supports.";
+		console.error(`[data-format] ${reason}`);
+		await acquireSyncHold({ owner: "data-format-guard", reason, waitMs: 0 });
+		return { compatible: false, written: false, message: reason };
+	}
+	try {
+		const stamped = writeDataFormatIfCompatible(dataDir);
+		return { compatible: stamped.compatible, written: stamped.written };
+	} catch (error) {
+		console.warn("[data-format] Could not stamp data-format.json:", error);
+		return { compatible: true, written: false };
+	}
 }
 
 export interface SyncReloadOptions {
@@ -232,17 +249,6 @@ export async function reloadAfterSyncPull(options?: SyncReloadOptions): Promise<
 		refreshWorkerRequestAdmission();
 	} catch (error) {
 		console.warn("[sync-reload] worker request admission refresh failed:", error);
-	}
-
-	const hooks = bridgeGlobal().__lhSyncReloadHooks;
-	if (hooks) {
-		for (const hook of [...hooks]) {
-			try {
-				await hook();
-			} catch (error) {
-				console.error("[sync-reload] reload hook failed:", error);
-			}
-		}
 	}
 
 	const reloadedAt = new Date().toISOString();

@@ -185,6 +185,8 @@ export interface PluginLifecycleContext {
 	readonly directory: string;
 	readonly dataDirectory: string;
 	readonly signal: AbortSignal;
+	/** Optional host sync services (present in server-hosted hooks such as beforeQuit; absent during pre-boot beforeLoad). */
+	readonly host?: PluginHostServices;
 	checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
 	getSyncSecret(key: string): Promise<string | null>;
 	setSyncSecret(key: string, value: string): Promise<void>;

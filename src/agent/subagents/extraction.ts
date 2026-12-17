@@ -1219,7 +1219,6 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		body: (jobKey: string) => Promise<EmissionStats>,
 	): Promise<EmissionStats> {
 		const jobKey = source.part ? `${source.id}#${source.part.i}` : source.id;
-		const releaseWork = beginWork("extraction", jobKey);
 		const t0 = performance.now();
 		try {
 			const stats = await body(jobKey);
@@ -1229,11 +1228,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			persistRunUsage(jobKey, Math.round(performance.now() - t0), undefined);
 			throw err;
 		} finally {
-			try {
-				finishExtraction(jobKey);
-			} finally {
-				releaseWork();
-			}
+			finishExtraction(jobKey);
 		}
 	}
 
@@ -1280,8 +1275,9 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		chunkTokens: number;
 		batches: ReturnType<typeof batchRuns>;
 		t0: number;
+		releaseWork: () => void;
 	}): Promise<EmissionStats> {
-		const { chatId, title, covered, failedOutputCalls, chunkTokens, batches, t0 } = params;
+		const { chatId, title, covered, failedOutputCalls, chunkTokens, batches, t0, releaseWork } = params;
 		try {
 			console.info(
 				`[extraction ${chatId}] pipeline start — ${covered.uncoveredTokens} uncovered tok, ` +
@@ -1365,9 +1361,13 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			console.error(`[extraction ${chatId}] pipeline failed (${Math.round(performance.now() - t0)}ms):`, err);
 			throw err;
 		} finally {
-			inFlight.delete(chatId);
-			clearChatRunningEntries(chatId);
-			emit("activity-changed", {});
+			try {
+				inFlight.delete(chatId);
+				clearChatRunningEntries(chatId);
+				emit("activity-changed", {});
+			} finally {
+				releaseWork();
+			}
 		}
 	}
 
@@ -1377,6 +1377,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		inFlight.add(chatId);
 		const t0 = performance.now();
 		let handedOff = false;
+		let releaseWork: (() => void) | undefined;
 		let preparing: RunningExtraction | undefined;
 		try {
 			let record = chatStore.getChat(chatId);
@@ -1406,6 +1407,10 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			const batches = batchRuns(covered.slots, covered.uncovered, chunkTokens);
 			if (batches.length === 0) return { status: "nothing_uncovered" };
 
+			// Hold one continuous extraction work lease across all batches so a
+			// sync hold cannot interleave between consecutive batches.
+			releaseWork = beginWork("extraction", chatId);
+
 			// The preflight row becomes the first actual batch, retaining its
 			// controller and start time. No separate job or usage record for prep.
 			const firstPart = batches.length > 1 ? { i: 1, n: batches.length } : undefined;
@@ -1424,6 +1429,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				chunkTokens,
 				batches,
 				t0,
+				releaseWork,
 			});
 			return { status: "started", done };
 		} catch (err) {
@@ -1437,9 +1443,13 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			throw err;
 		} finally {
 			if (!handedOff) {
-				inFlight.delete(chatId);
-				clearChatRunningEntries(chatId);
-				emit("activity-changed", {});
+				try {
+					inFlight.delete(chatId);
+					clearChatRunningEntries(chatId);
+					emit("activity-changed", {});
+				} finally {
+					releaseWork?.();
+				}
 			}
 		}
 	}
@@ -1669,10 +1679,23 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			}
 			// Both readiness refusals and busy refusals precede persistent writes.
 			refuseIfStagesUnready();
-			onAdmitted?.();
-			const importedAt = new Date().toISOString();
-			graphStore.upsertSource({ id, filePath: input.filePath, importedAt });
-			return await runNotesExtraction({ id, ...input, importedAt });
+			let releaseWork: (() => void) | undefined;
+			try {
+				releaseWork = beginWork("extraction", id);
+			} catch (err) {
+				if (isSyncHoldError(err)) {
+					throw new NotesImportError("busy", { nodes: 0, chains: 0 }, err.message, { cause: err });
+				}
+				throw err;
+			}
+			try {
+				onAdmitted?.();
+				const importedAt = new Date().toISOString();
+				graphStore.upsertSource({ id, filePath: input.filePath, importedAt });
+				return await runNotesExtraction({ id, ...input, importedAt });
+			} finally {
+				releaseWork();
+			}
 		} catch (err) {
 			if (err instanceof NotesImportError || err instanceof ModelsNotConfiguredError || err instanceof ProviderKeyMissingError) throw err;
 			throw new NotesImportError("failed", { nodes: 0, chains: 0 }, err instanceof Error ? err.message : String(err), { cause: err });

@@ -1886,6 +1886,7 @@ export interface PluginLifecycleContext {
     readonly directory: string;
     readonly dataDirectory: string;
     readonly signal: AbortSignal;
+    readonly host?: PluginHostServices;
     checkDataFormat(dataDir?: string): DataFormatCompatibilityResult;
     getSyncSecret(key: string): Promise<string | null>;
     setSyncSecret(key: string, value: string): Promise<void>;
@@ -1894,7 +1895,7 @@ export interface PluginLifecycleContext {
 }
 ```
 
-**Related types:** [DataFormatCompatibilityResult](data-format.md#dataformatcompatibilityresult).
+**Related types:** [DataFormatCompatibilityResult](data-format.md#dataformatcompatibilityresult), [PluginHostServices](plugins.md#pluginhostservices).
 
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
@@ -1902,6 +1903,7 @@ export interface PluginLifecycleContext {
 - [directory](#pluginlifecyclecontext-directory)
 - [dataDirectory](#pluginlifecyclecontext-datadirectory)
 - [signal](#pluginlifecyclecontext-signal)
+- [host](#pluginlifecyclecontext-host)
 - [checkDataFormat](#pluginlifecyclecontext-checkdataformat)
 - [getSyncSecret](#pluginlifecyclecontext-getsyncsecret)
 - [setSyncSecret](#pluginlifecyclecontext-setsyncsecret)
@@ -1930,6 +1932,14 @@ readonly dataDirectory: string;
 
 ```ts
 readonly signal: AbortSignal;
+```
+
+### PluginLifecycleContext host
+
+Optional host sync services (present in server-hosted hooks such as beforeQuit; absent during pre-boot beforeLoad).
+
+```ts
+readonly host?: PluginHostServices;
 ```
 
 ### PluginLifecycleContext checkDataFormat

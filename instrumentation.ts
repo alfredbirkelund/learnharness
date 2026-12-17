@@ -4,6 +4,9 @@ export async function register() {
 	if (process.env.NEXT_RUNTIME === "nodejs") {
 		// Node's 250 ms per-address default abandons slow IPv4 connects on DNS64 networks with no IPv6 route.
 		(await import("node:net")).setDefaultAutoSelectFamilyAttemptTimeout(2000);
+		const { ensureServerDataFormat } = await import("./src/server/sync-hold.ts");
+		try { await ensureServerDataFormat(); }
+		catch (error) { console.error("[data-format] Startup compatibility check failed:", error); }
 		const { initializeModelCatalog } = await import("./src/server/remote-model-catalog.ts");
 		initializeModelCatalog();
 		const { initializePlugins } = await import("./src/server/plugins.ts");

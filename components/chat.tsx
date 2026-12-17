@@ -1736,6 +1736,10 @@ export function Chat({
 		if (localStreamRef.current || turnInFlightRef.current) return;
 		void syncFromServer();
 	});
+	useServerEvent("sync-reloaded", () => {
+		if (localStreamRef.current || turnInFlightRef.current) return;
+		void syncFromServer();
+	});
 
 	const onSend = () => {
 		if (!isInteractionScopeEligible(sessionFindScopeRef.current, controller) || submissionRunner.occupied) return;

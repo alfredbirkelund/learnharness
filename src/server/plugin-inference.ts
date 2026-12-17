@@ -13,6 +13,7 @@ import type { PluginInference, PluginInferenceOptions, PluginInferenceRequest } 
 import type { ModelCatalogResponse } from "../core/contracts/models.ts";
 import { NATIVE_SUBSCRIPTIONS } from "../core/contracts/subscriptions.ts";
 import { providerKeyMissing } from "../core/settings.ts";
+import { beginWork } from "../core/sync-hold.ts";
 import { validatePluginInferenceOptions as optionsFor } from "../core/plugin-validation.ts";
 
 /** Complete dependency seam for off-network tests; production defaults are lazy
@@ -213,19 +214,24 @@ export function createPluginInference(
 		// ACP is a native agent connection, not a raw model backend. Refuse
 		// before catalog discovery or engine construction can touch the CLI.
 		if (model.provider === ANTIGRAVITY_PROVIDER) throw new Error("Antigravity (ACP) is not available for raw plugin inference (stream/complete).");
-		const engine = await bounded(engineFor(model, purpose), combined);
-		if (options.reasoning !== undefined && options.reasoning !== engine.level) throw new Error("Set model.thinkingLevel instead of overriding engine reasoning");
-		// One-shot calls have no saved conversation. Own one routing identity per
-		// invocation (also stable across transport retries), never a plugin option.
-		// Claude Code must not retain/reuse a live process for a one-shot request.
-		const sessionId = model.provider === CLAUDE_CODE_PROVIDER ? undefined : randomUUID();
-		const source = engine.streamFn(engine.model, normalizeContext(request.context), { ...options, signal: combined, ...(sessionId ? { sessionId } : {}) });
-		for await (const event of source) {
-			if (event.type === "done" || event.type === "error") {
-				const message = event.type === "done" ? event.message : event.error;
-				if (message.stopReason !== "aborted" && usageWasAdmitted(message.usage)) onUsage(model, message.usage);
+		const releaseWork = beginWork("plugin-inference");
+		try {
+			const engine = await bounded(engineFor(model, purpose), combined);
+			if (options.reasoning !== undefined && options.reasoning !== engine.level) throw new Error("Set model.thinkingLevel instead of overriding engine reasoning");
+			// One-shot calls have no saved conversation. Own one routing identity per
+			// invocation (also stable across transport retries), never a plugin option.
+			// Claude Code must not retain/reuse a live process for a one-shot request.
+			const sessionId = model.provider === CLAUDE_CODE_PROVIDER ? undefined : randomUUID();
+			const source = engine.streamFn(engine.model, normalizeContext(request.context), { ...options, signal: combined, ...(sessionId ? { sessionId } : {}) });
+			for await (const event of source) {
+				if (event.type === "done" || event.type === "error") {
+					const message = event.type === "done" ? event.message : event.error;
+					if (message.stopReason !== "aborted" && usageWasAdmitted(message.usage)) onUsage(model, message.usage);
+				}
+				yield event;
 			}
-			yield event;
+		} finally {
+			releaseWork();
 		}
 	};
 	return {

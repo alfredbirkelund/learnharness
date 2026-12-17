@@ -90,10 +90,6 @@ declare global {
 			subscriptions?: NativeSubscriptionControlBridge;
 			sync?: {
 				status: () => Promise<Record<string, unknown>>;
-				setToken: (key: string, value: string) => Promise<{ ok: boolean }>;
-				hasToken: (key: string) => Promise<{ ok: boolean; has: boolean }>;
-				clearToken: (key: string) => Promise<{ ok: boolean; deleted: boolean }>;
-				triggerReload: (options?: { reason?: string; changedFiles?: string[] }) => Promise<{ ok: boolean; status: number; error?: string }>;
 				openExternalAuth: (targetUrl: string) => Promise<{ ok: boolean }>;
 				onReloaded: (cb: (info: { timestamp: string; reason?: string; changedFiles?: string[] }) => void) => () => void;
 			};
