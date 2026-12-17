@@ -49,6 +49,16 @@ export * from "./settings-body.ts";
 export { batchTranscriptionPost } from "./batch-stt.ts";
 export { customSttKeyGet, customSttKeyMutation, clearCustomSttKey } from "./custom-stt-key.ts";
 export { localSttStatusResponse, localSttDownloadResponse, localSttRemoveResponse, transcribeParakeet } from "./local-stt/http.ts";
+export {
+	mintLiveVoiceToken,
+	handleLiveVoiceBridge,
+	distillSpokenCue,
+	type LiveVoiceTokenRequest,
+	type LiveVoiceTokenResult,
+	type LiveVoiceTokenDeps,
+	type LiveVoiceBridgeDeps,
+	type LiveVoiceBridgeResult,
+} from "./live-voice.ts";
 export { fileAccessConfigurationError } from "./file-access.ts";
 export * from "./turn-liveness.ts";
 export * from "./turn-runs.ts";

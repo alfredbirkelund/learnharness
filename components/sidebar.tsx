@@ -60,7 +60,7 @@ const STORAGE_KEY = "lh:sidebar-open";
  *
  * Mirrors SIDEBAR_AUTOCLOSE in electron/main.cjs — keep in sync.
  */
-import type { ChatGPTControlBridge, NativeSubscriptionControlBridge } from "@/src/core";
+import type { ChatGPTControlBridge, MiniHudAction, MiniHudState, NativeSubscriptionControlBridge } from "@/src/core";
 import type { UpdateState } from "@/components/settings/update-settings.tsx";
 import { FilePathDropZone } from "@/components/file-path-drop-zone";
 import type { DesktopUIPreferences } from "@/components/ui-preferences";
@@ -93,6 +93,39 @@ declare global {
 				listSources: () => Promise<Array<{ id: string; name: string; kind: "screen" | "window"; displayId: string; thumbnailDataUrl: string }>>;
 				selectSource: (sourceId: string) => Promise<{ ok: true; sourceId: string; expiresAt: number }>;
 				clearSelectedSource: () => Promise<{ ok: true }>;
+			};
+			/** Offline sherpa-onnx wake-word engine + global PTT shortcut bridge. */
+			wakeWord?: {
+				status: () => Promise<{
+					running: boolean;
+					mode: string;
+					wakePhrase: string;
+					modelId: string;
+					modelDir: string | null;
+					modelInstalled: boolean;
+					sherpaAvailable: boolean | null;
+					ptt: { shortcut: string | null; registered: boolean; active: boolean; reason: string | null };
+					error: string | null;
+				}>;
+				start: (options?: { wakePhrase?: string; threshold?: number; score?: number; modelDir?: string }) => Promise<unknown>;
+				stop: () => Promise<unknown>;
+				feedPcm: (pcm: Uint8Array | Int16Array | ArrayBuffer) => Promise<{ ok: boolean; running: boolean }>;
+				setPhrase: (phrase: string) => Promise<unknown>;
+				setPttShortcut: (shortcut: string | null) => Promise<{ shortcut: string | null; registered: boolean; reason: string | null }>;
+				onDetected: (cb: (payload: { keyword: string; timestamp: number }) => void) => () => void;
+				onPtt: (cb: (payload: { active: boolean; shortcut: string; timestamp: number }) => void) => () => void;
+			};
+			/** Floating always-on-top Mini-HUD window bridge. */
+			miniHud?: {
+				toggle: () => Promise<{ open: boolean }>;
+				open: () => Promise<{ open: boolean }>;
+				close: () => Promise<{ open: boolean }>;
+				syncState: (patch: Partial<MiniHudState>) => Promise<MiniHudState>;
+				getState: () => Promise<{ open: boolean; state: MiniHudState }>;
+				action: (action: MiniHudAction) => Promise<{ ok: boolean; action: MiniHudAction }>;
+				focusMain: () => Promise<{ focused: boolean }>;
+				onState: (cb: (state: MiniHudState) => void) => () => void;
+				onAction: (cb: (action: MiniHudAction) => void) => () => void;
 			};
 			/** Host-owned device UI preferences. Not a plugin API. */
 			uiPreferences?: DesktopUIPreferences;
@@ -1226,6 +1259,9 @@ function SessionsSidebar() {
 export function AppShell({ children }: { children: React.ReactNode }) {
 	const [contentRoot, setContentRoot] = useState<HTMLElement | null>(null);
 	const pathname = usePathname();
+	if (pathname === "/mini-hud") {
+		return <div className="h-dvh w-full overflow-hidden bg-background text-foreground">{children}</div>;
+	}
 	return (
 		<HostRouteLifetimeProvider pathname={pathname}>
 		<HostContentRootContext.Provider value={contentRoot}>

@@ -24,7 +24,7 @@
  *     would shadow every settings-page key change until restart.
  */
 
-const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell, dialog, screen, desktopCapturer } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell, dialog, screen, desktopCapturer, globalShortcut } = require("electron");
 const { expandAppWindow } = require("./window-expansion.cjs");
 const { pickAttachmentPath } = require("./attachment-picker.cjs");
 const { attachContextMenu } = require("./context-menu.cjs");
@@ -41,6 +41,8 @@ const {
 	isDisplayCapturePermissionRequestAllowed,
 	normalizeOrigin,
 } = require("./display-capture.cjs");
+const { createWakeWordController } = require("./wake-word.cjs");
+const { createMiniHudController } = require("./mini-hud.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
 const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
@@ -75,7 +77,7 @@ function applyChrome(win) {
 	if (win.isDestroyed()) return;
 	const colors = chromeColors(appearance);
 	win.setBackgroundColor(colors.color);
-	if (process.platform !== "darwin") win.setTitleBarOverlay(colors);
+	if (process.platform !== "darwin" && win !== miniHud?.window) win.setTitleBarOverlay(colors);
 }
 
 /** The packaged standalone server (extraResources → Resources/server).
@@ -166,6 +168,8 @@ let subscriptionChild = null;
 // Per-launch request capability, never OAuth tokens and never renderer state.
 let desktopAPISecret = null;
 let reopenWindow = null;
+let wakeWord = null;
+let miniHud = null;
 const trustedAppWindows = new Set();
 let displayCapture = null;
 
@@ -288,7 +292,14 @@ function waitUntilUp(url, tries = 150) {
 	});
 }
 
+function teardownDesktopHelpers() {
+	try { void wakeWord?.dispose(); } catch { /* ignore */ }
+	try { miniHud?.dispose(); } catch { /* ignore */ }
+	try { globalShortcut?.unregisterAll?.(); } catch { /* ignore */ }
+}
+
 function killServer() {
+	teardownDesktopHelpers();
 	chatgpt?.close();
 	subscriptions?.close();
 	if (!serverProcess) return;
@@ -841,6 +852,18 @@ async function main() {
 		release: os.release(),
 	});
 	displayCapture.registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, trustedSender });
+	wakeWord = createWakeWordController({ dataDir, globalShortcut, logger: log });
+	wakeWord.registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, trustedSender });
+	miniHud = createMiniHudController({
+		BrowserWindow,
+		trustedAppWindows,
+		origin: new URL(url).origin,
+		preloadPath: path.join(__dirname, "preload.cjs"),
+		getBackgroundColor: () => chromeColors(appearance).color,
+		platform: process.platform,
+		openExternal: openExternalLink,
+	});
+	miniHud.registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, trustedSender });
 
 	// Renderer controls contain no token/URL/code operation. The separate server
 	// child is the only recipient of credential leases over inherited IPC.

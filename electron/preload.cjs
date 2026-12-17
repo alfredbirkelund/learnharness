@@ -34,6 +34,14 @@
  *   window.lh.displayCapture — opt-in desktop display/window capture bridge:
  *   capabilities(), listSources(), selectSource(id), clearSelectedSource().
  *
+ *   window.lh.wakeWord — offline sherpa-onnx wake-word engine + global PTT:
+ *   status(), start(), stop(), feedPcm(), setPhrase(), setPttShortcut(),
+ *   onDetected(), onPtt().
+ *
+ *   window.lh.miniHud — floating always-on-top Mini-HUD window bridge:
+ *   toggle(), open(), close(), syncState(), getState(), action(), focusMain(),
+ *   onState(), onAction().
+ *
  * Channel names are mirrored in Electron main handlers — keep them in sync.
  */
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
@@ -59,6 +67,43 @@ contextBridge.exposeInMainWorld("lh", {
 		listSources: () => ipcRenderer.invoke("lh:display-capture:list-sources"),
 		selectSource: (sourceId) => ipcRenderer.invoke("lh:display-capture:select-source", sourceId),
 		clearSelectedSource: () => ipcRenderer.invoke("lh:display-capture:clear-source"),
+	},
+	wakeWord: {
+		status: () => ipcRenderer.invoke("lh:wake-word:status"),
+		start: (options) => ipcRenderer.invoke("lh:wake-word:start", options),
+		stop: () => ipcRenderer.invoke("lh:wake-word:stop"),
+		feedPcm: (pcm) => ipcRenderer.invoke("lh:wake-word:feed-pcm", pcm),
+		setPhrase: (phrase) => ipcRenderer.invoke("lh:wake-word:set-phrase", phrase),
+		setPttShortcut: (shortcut) => ipcRenderer.invoke("lh:wake-word:set-ptt-shortcut", shortcut),
+		onDetected: (cb) => {
+			const listener = (_event, payload) => cb(payload);
+			ipcRenderer.on("lh:wake-word:detected", listener);
+			return () => ipcRenderer.removeListener("lh:wake-word:detected", listener);
+		},
+		onPtt: (cb) => {
+			const listener = (_event, payload) => cb(payload);
+			ipcRenderer.on("lh:wake-word:ptt", listener);
+			return () => ipcRenderer.removeListener("lh:wake-word:ptt", listener);
+		},
+	},
+	miniHud: {
+		toggle: () => ipcRenderer.invoke("lh:hud:toggle"),
+		open: () => ipcRenderer.invoke("lh:hud:open"),
+		close: () => ipcRenderer.invoke("lh:hud:close"),
+		syncState: (patch) => ipcRenderer.invoke("lh:hud:sync-state", patch),
+		getState: () => ipcRenderer.invoke("lh:hud:get-state"),
+		action: (action) => ipcRenderer.invoke("lh:hud:action", action),
+		focusMain: () => ipcRenderer.invoke("lh:hud:focus-main"),
+		onState: (cb) => {
+			const listener = (_event, state) => cb(state);
+			ipcRenderer.on("lh:hud:state", listener);
+			return () => ipcRenderer.removeListener("lh:hud:state", listener);
+		},
+		onAction: (cb) => {
+			const listener = (_event, action) => cb(action);
+			ipcRenderer.on("lh:hud:action", listener);
+			return () => ipcRenderer.removeListener("lh:hud:action", listener);
+		},
 	},
 	// Host-owned preferences only. Main checks the exact sender and key/codec.
 	uiPreferences: {

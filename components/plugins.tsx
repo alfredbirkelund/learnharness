@@ -84,6 +84,8 @@ export function PluginsProvider({ children }: { children: ReactNode }) {
 	const [manager, setManager] = useState<PluginFrontendManager | null>(null);
 	const [uiStore, setUiStore] = useState<ReturnType<typeof createPluginUiStore> | null>(null);
 	useEffect(() => {
+		// Secondary Mini-HUD window shares state over IPC/SSE and must not double-activate plugins.
+		if (window.location?.pathname === "/mini-hud") return;
 		if (!window.__lhPluginWindow || window.__lhPluginWindow.disposed) {
 			window.__lhPluginWindow = createPluginWindowOwner({
 				reservedCodeBlockLanguages: [BUILTIN_MERMAID_LANGUAGE], reservedToolNames: reservedToolRendererNames(),
