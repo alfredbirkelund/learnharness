@@ -83,7 +83,13 @@ declare global {
 			openPluginsFolder?: () => Promise<void>;
 			/** Opt-in desktop display/window capture bridge for plugins and renderer features. */
 			displayCapture?: {
-				capabilities: () => Promise<{ available: boolean; platform: string; useSystemPicker: boolean; canListSources: boolean }>;
+				capabilities: () => Promise<{
+					available: boolean;
+					platform: string;
+					useSystemPicker: boolean;
+					pickerStrategy: "macos-system-picker" | "wayland-portal" | "in-app-picker";
+					canListSources: boolean;
+				}>;
 				listSources: () => Promise<Array<{ id: string; name: string; kind: "screen" | "window"; displayId: string; thumbnailDataUrl: string }>>;
 				selectSource: (sourceId: string) => Promise<{ ok: true; sourceId: string; expiresAt: number }>;
 				clearSelectedSource: () => Promise<{ ok: true }>;
