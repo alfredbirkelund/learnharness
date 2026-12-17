@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { NextRequest } from "next/server";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { createFauxCore, fauxAssistantMessage, fauxToolCall, type AssistantMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
 import corePluginIds from "../core-plugins.json";
@@ -45,15 +45,24 @@ import {
 	SYNC_LIFECYCLE_IPC_CHANNEL,
 } from "../src/server/sync-hold.ts";
 import { handleChatInput } from "../src/server/chat-handler.ts";
+import { deliverJobResult, discardChatDeliveries, setTurnRunner } from "../src/server/jobs.ts";
+import { runPiTurn } from "../src/server/pi/ui-stream.ts";
+import { stores } from "../src/server/stores.ts";
+import { endTurn } from "../src/server/turn-liveness.ts";
+import { runningTurn, unregisterTurn } from "../src/server/turn-runs.ts";
 import { eventsResponse } from "../src/server/events-stream.ts";
 import { createPluginHost } from "../src/server/plugin-host.ts";
 import { createSideChatService } from "../src/server/side-chat.ts";
 import { createPluginInference } from "../src/server/plugin-inference.ts";
+import { createProberAgent, createTeacherAgent } from "../src/agent/teacher-agent.ts";
 import { createExtractionPipeline, NotesImportError } from "../src/agent/subagents/extraction.ts";
 import { createPluginWorkerService } from "../src/agent/plugin-workers.ts";
 import { createPluginAgentService } from "../src/agent/plugin-agents.ts";
 import { createJobRunner } from "../src/agent/subagents/runner.ts";
 import { isSensitivePath } from "../src/agent/tools/fs-shared.ts";
+import { preparePluginQuestionType } from "../src/core/plugin-questions.ts";
+import { newUserMessage, pendingPluginQuestionOf, type LhMessage } from "../src/core/native-messages.ts";
+import { buildProbeHandoffSteer } from "../src/core/contracts.ts";
 import { createPluginTaskRecordStore } from "../src/store/plugin-task-records.ts";
 import { createPluginAgentRecordStore } from "../src/store/plugin-agent-records.ts";
 import { GET as holdGET, POST as holdPOST } from "../app/api/sync/hold/route.ts";
@@ -1328,6 +1337,302 @@ describe("GitHub data sync host seams (PR 3)", () => {
 			assert.equal(jobDelivered, true);
 			assert.equal(getActiveSyncWork().length, 0);
 		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("releases beginWork on stale TurnPreparation early-return, survives killServer throw in handleBeforeQuit, re-defers plugin-worker timeout across queued holds, and retries fast-released sync_hold 503s in jobs.ts", async () => {
+		const root = makeTempDir("lh-sync-pass2-regressions-");
+		const origChatStore = stores.chatStore;
+		const origSettingsStore = stores.settingsStore;
+		const origOpenRouterKey = process.env.OPENROUTER_API_KEY;
+		const globalPlugins = globalThis as typeof globalThis & { __lhPlugins?: unknown };
+		const prevPlugins = globalPlugins.__lhPlugins;
+		try {
+			// 1. handleBeforeQuit: a throw from killServer MUST NEVER prevent quit()!
+			let quitCalledAfterThrow = false;
+			const lifecycle = createSyncLifecycle({ dataDir: root, quitTimeoutMs: 500 });
+			const quitOutcome = await lifecycle.handleBeforeQuit(
+				{ preventDefault() {} },
+				{
+					timeoutMs: 500,
+					runPush: async () => {},
+					killServer: () => { throw new Error("killServer exploded"); },
+					quit: () => { quitCalledAfterThrow = true; },
+				},
+			);
+			assert.equal(quitOutcome.timedOut, false);
+			assert.equal(quitCalledAfterThrow, true, "quit() MUST still run when killServer() throws");
+
+			// 2. chat-handler: stale TurnPreparation early-return in BOTH onFinish and onSettleFailure MUST call releaseWork()!
+			let gradeCalls = 0;
+			const questionDef = preparePluginQuestionType({
+				id: "sync-prep-q",
+				label: "Sync Prep Question",
+				contractVersion: 1,
+				showThinking: false,
+				questionSchema: Type.Object({ prompt: Type.String() }),
+				answerSchema: Type.String(),
+				probe: { toolName: "plugin_sync_prep_q", description: "Pose question" },
+				gradeAnswer: async () => {
+					gradeCalls++;
+					return { outcome: "correct", summary: "Graded" };
+				},
+			});
+			const questionContrib = {
+				pluginId: "fixture-sync-prep",
+				definition: questionDef,
+				variant: "probe" as const,
+				signal: new AbortController().signal,
+				requireActive() {},
+			};
+			// Pose one real plugin question to obtain canonical annotated messages.
+			const poseFaux = createFauxCore({});
+			poseFaux.setResponses([
+				fauxAssistantMessage([fauxToolCall("plugin_sync_prep_q", { question: "Q?", payload: { prompt: "P" } }, { id: "call_prep_1" })], { stopReason: "toolUse" }),
+			]);
+			const poseAgent = createProberAgent({ chatId: "pose_tmp" } as never, {
+				chatId: "pose_tmp",
+				messages: [newUserMessage("Start")],
+				engine: { model: poseFaux.getModel(), streamFn: poseFaux.streamSimple },
+				pluginContributions: () => ({ instructions: [], tools: [], questionTypes: [questionContrib] }),
+			});
+			let canonicalPose: LhMessage[] = [];
+			const poseHandle = runPiTurn({ agent: poseAgent, onFinish(msgs) { canonicalPose = msgs as LhMessage[]; } });
+			await new Response(poseHandle.subscribe()).text();
+			const snapshot = pendingPluginQuestionOf(canonicalPose)!;
+			assert.ok(snapshot);
+			assert.equal(snapshot.requiresGrading, true, "test question must trigger TurnPreparation grading");
+
+			const memChats = new Map<string, ChatRecord>();
+			let throwOnSecondSave = false;
+			let saveCount = 0;
+			let onSaveThrowHook: (() => void) | null = null;
+			stores.chatStore = {
+				...origChatStore,
+				getChat: (id: string) => {
+					const found = memChats.get(id);
+					return found ? structuredClone(found) : null;
+				},
+				saveMessages: (id: string, messages: LhMessage[]) => {
+					saveCount++;
+					if (throwOnSecondSave && saveCount >= 2) {
+						onSaveThrowHook?.();
+						throw new Error("simulated persist failure");
+					}
+					const existing = memChats.get(id);
+					if (!existing) return null;
+					const updated = { ...existing, messages: structuredClone(messages), updatedAt: new Date().toISOString() };
+					memChats.set(id, updated);
+					return structuredClone(updated);
+				},
+				appendTurnUsage: () => {},
+				saveSettings: (id: string, patch: ChatRecord["settings"]) => {
+					const existing = memChats.get(id);
+					if (!existing) return null;
+					const updated = { ...existing, settings: { ...existing.settings, ...patch } };
+					memChats.set(id, updated);
+					return structuredClone(updated);
+				},
+			} as unknown as ChatStore;
+			stores.settingsStore = {
+				...origSettingsStore,
+				readSettings: () => ({ version: 1, graph: { enabled: false }, models: { strong: { model: { provider: "openrouter", id: "z-ai/glm-5.3-flash" } } } }),
+			} as unknown as typeof origSettingsStore;
+			process.env.OPENROUTER_API_KEY = "isolated-test-fixture-only";
+			globalPlugins.__lhPlugins = {
+				host: {
+					resolveQuestionType: () => ({ status: "available", definition: questionDef, signal: questionContrib.signal, requireActive() {} }),
+					getAgentContributions: () => ({ instructions: [], tools: [], questionTypes: [questionContrib], problemTypes: [] }),
+				},
+				ready: Promise.resolve(),
+			};
+
+			// 2a. Stale TurnPreparation when onFinish fires!
+			const staleFinishChatId = "chat_stale_finish";
+			memChats.set(staleFinishChatId, {
+				id: staleFinishChatId,
+				title: "Stale Finish",
+				createdAt: "2026-12-17T00:00:00.000Z",
+				updatedAt: "2026-12-17T00:00:00.000Z",
+				version: 2,
+				messages: structuredClone(canonicalPose),
+				settings: { model: { provider: "openrouter", id: "z-ai/glm-5.3-flash" } },
+			});
+			let releaseStreamA!: () => void;
+			const gateStreamA = new Promise<void>((r) => { releaseStreamA = r; });
+			const resA = await handleChatInput(
+				staleFinishChatId,
+				{ type: "plugin-question-answer", questionId: snapshot.questionId, occurrence: snapshot.occurrence, answer: "42" },
+				(opts) =>
+					createTeacherAgent(undefined, {
+						...opts,
+						engine: makeScriptedEngine(async () => {
+							await gateStreamA;
+							return makeFakeAssistantMessage([{ type: "text", text: "Finished after supersede." }]);
+						}),
+					}),
+			);
+			assert.equal(resA.status, 200);
+			assert.equal(gradeCalls, 1, "async grader must run so TurnPreparation is active");
+			assert.ok(getActiveSyncWork().some((w) => w.kind === "turn" && w.id === staleFinishChatId));
+			const liveHandleA = runningTurn(staleFinishChatId);
+			// Invalidate preparation BEFORE stream finishes so preparation.isCurrent() === false in onFinish!
+			endTurn(staleFinishChatId);
+			unregisterTurn(staleFinishChatId);
+			releaseStreamA();
+			if (liveHandleA) await new Response(liveHandleA.subscribe()).text();
+			assert.equal(getActiveSyncWork().length, 0, "stale TurnPreparation early-return in onFinish MUST call releaseWork()");
+			const postStaleHoldA = await acquireSyncHold({ reason: "verify-no-leak-a", owner: "test", waitMs: 50 });
+			assert.equal(postStaleHoldA.ok, true);
+			if (postStaleHoldA.ok) postStaleHoldA.release();
+
+			// 2b. Stale TurnPreparation when onSettleFailure fires!
+			const staleFailChatId = "chat_stale_settle_fail";
+			memChats.set(staleFailChatId, {
+				id: staleFailChatId,
+				title: "Stale Settle Failure",
+				createdAt: "2026-12-17T00:00:00.000Z",
+				updatedAt: "2026-12-17T00:00:00.000Z",
+				version: 2,
+				messages: structuredClone(canonicalPose),
+				settings: { model: { provider: "openrouter", id: "z-ai/glm-5.3-flash" } },
+			});
+			saveCount = 0;
+			throwOnSecondSave = true;
+			onSaveThrowHook = () => {
+				endTurn(staleFailChatId);
+				unregisterTurn(staleFailChatId);
+			};
+			const resB = await handleChatInput(
+				staleFailChatId,
+				{ type: "plugin-question-answer", questionId: snapshot.questionId, occurrence: snapshot.occurrence, answer: "42" },
+				(opts) =>
+					createTeacherAgent(undefined, {
+						...opts,
+						engine: makeScriptedEngine(() => makeFakeAssistantMessage([{ type: "text", text: "Will throw on persist." }])),
+					}),
+			);
+			assert.equal(resB.status, 200);
+			assert.equal(gradeCalls, 2, "async grader must run for onSettleFailure case too");
+			const liveHandleB = runningTurn(staleFailChatId);
+			if (liveHandleB) await new Response(liveHandleB.subscribe()).text();
+			throwOnSecondSave = false;
+			onSaveThrowHook = null;
+			assert.equal(getActiveSyncWork().length, 0, "stale TurnPreparation early-return in onSettleFailure MUST call releaseWork()");
+
+			// 3. plugin-workers: deferred timeout callback MUST re-check isSyncHeld() across a queued second hold!
+			const taskStoreDir = path.join(root, "worker-timeout-holds");
+			const baseTaskStore = createPluginTaskRecordStore(taskStoreDir);
+			let timeoutWritesDuringHold = 0;
+			const trackedStore = {
+				...baseTaskStore,
+				save(record: Parameters<typeof baseTaskStore.save>[0]) {
+					if (isSyncHeld()) timeoutWritesDuringHold++;
+					baseTaskStore.save(record);
+				},
+			};
+			const workerSvc = createPluginWorkerService({
+				store: trackedStore,
+				engineFor: () =>
+					makeScriptedEngine(() =>
+						makeFakeAssistantMessage([{ type: "toolCall", id: "tc_never", name: "submit_result", arguments: { result: { ok: true } } }], "toolUse"),
+					),
+			});
+			workerSvc.register({
+				id: "timeout-worker",
+				instructions: "Run",
+				resultSchema: Type.Object({ ok: Type.Boolean() }, { additionalProperties: false }),
+			});
+			const queuedTask = workerSvc.start("timeout-worker", {
+				requestId: "req_timeout_queued_hold",
+				input: {},
+				prompt: "Timeout across holds",
+				model: { provider: "fixture", id: "fixture-model" },
+				purpose: "background",
+				timeoutMs: 25,
+			});
+			const holdFirst = await acquireSyncHold({ reason: "First hold", owner: "sync1", waitMs: 50 });
+			assert.equal(holdFirst.ok, true);
+			// Queue second hold BEFORE first hold releases (so notifyDrainWaiters claims holdSecond synchronously before holdReleaseListeners run!).
+			const holdSecondPromise = acquireSyncHold({ reason: "Second hold", owner: "sync2", waitMs: 500 });
+			await new Promise((r) => setTimeout(r, 45));
+			assert.equal(timeoutWritesDuringHold, 0, "timeout must defer during first hold");
+			assert.equal(workerSvc.get(queuedTask.id).status, "queued");
+			if (holdFirst.ok) holdFirst.release();
+			const holdSecond = await holdSecondPromise;
+			assert.equal(holdSecond.ok, true);
+			await new Promise((r) => setTimeout(r, 30));
+			assert.equal(timeoutWritesDuringHold, 0, "deferred timeout callback MUST re-defer while queued second hold is active");
+			assert.equal(workerSvc.get(queuedTask.id).status, "queued");
+			if (holdSecond.ok) holdSecond.release();
+			const timedOutOutcome = await workerSvc.wait(queuedTask.id);
+			assert.equal(timedOutOutcome.status, "failed");
+			if (timedOutOutcome.status === "failed") {
+				assert.equal(timedOutOutcome.error.code, "timeout");
+			}
+			assert.equal(timeoutWritesDuringHold, 0, "zero writes may occur while any hold is active");
+			await workerSvc.dispose();
+
+			// 4. jobs.ts: fast hold release race (503 code:"sync_hold" retries cleanly even when isSyncHeld() is already false!)
+			const wakeChatId = "chat_fast_hold_race";
+			memChats.set(wakeChatId, {
+				id: wakeChatId,
+				title: "Fast Hold Race",
+				createdAt: "2026-12-17T00:00:00.000Z",
+				updatedAt: "2026-12-17T00:00:00.000Z",
+				version: 2,
+				messages: [newUserMessage("Hello")],
+			});
+			let wakeAttempts = 0;
+			setTurnRunner(async (cid, input) => {
+				wakeAttempts++;
+				if (wakeAttempts === 1) {
+					// Simulate hold active during handleChatInput, then released milliseconds BEFORE pump() resumes!
+					const tempHold = await acquireSyncHold({ reason: "Brief pull", owner: "sync", waitMs: 50 });
+					assert.equal(tempHold.ok, true);
+					const res = await handleChatInput(cid, input);
+					assert.equal(res.status, 503);
+					const body = (await res.json()) as { code?: string };
+					assert.equal(body.code, "sync_hold");
+					assert.equal(res.headers.get("x-lh-sync-hold"), "1");
+					if (tempHold.ok) tempHold.release();
+					assert.equal(isSyncHeld(), false);
+					return { status: res.status, code: body.code };
+				}
+				if (input.type === "steers") {
+					const existing = memChats.get(cid)!;
+					memChats.set(cid, { ...existing, messages: [...existing.messages, ...input.steers] });
+				}
+				return 200;
+			});
+			try {
+				const steer = buildProbeHandoffSteer(wakeChatId);
+				await deliverJobResult(steer);
+				assert.equal(wakeAttempts, 2, "jobs.ts must retry 503 code:sync_hold even after hold already released");
+			} finally {
+				discardChatDeliveries(wakeChatId);
+				setTurnRunner(async (chatId, input) => {
+					const res = await handleChatInput(chatId, input);
+					if (res.status === 503) {
+						const body = await res.json().catch(() => null) as { code?: unknown } | null;
+						const code = typeof body?.code === "string"
+							? body.code
+							: res.headers.get("x-lh-sync-hold") === "1"
+								? "sync_hold"
+								: undefined;
+						return code ? { status: res.status, code } : res.status;
+					}
+					await res.arrayBuffer().catch(() => undefined);
+					return res.status;
+				});
+			}
+		} finally {
+			stores.chatStore = origChatStore;
+			stores.settingsStore = origSettingsStore;
+			if (origOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+			else process.env.OPENROUTER_API_KEY = origOpenRouterKey;
+			globalPlugins.__lhPlugins = prevPlugins;
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});

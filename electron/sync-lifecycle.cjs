@@ -662,8 +662,13 @@ function createSyncLifecycle({
 				log(`sync on-quit push failed: ${outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}`);
 			}
 			quitCompleted = true;
-			killServer?.();
-			quit?.();
+			try {
+				killServer?.();
+			} catch (err) {
+				log(`sync on-quit killServer failed: ${err instanceof Error ? err.message : String(err)}`);
+			} finally {
+				quit?.();
+			}
 			return {
 				timedOut: Boolean(outcome.timedOut),
 				skipped: false,

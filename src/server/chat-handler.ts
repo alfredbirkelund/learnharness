@@ -229,6 +229,15 @@ setTurnRunner(async (chatId, input) => {
 	const res = await handleChatInput(chatId, input);
 	// Drive the stream to completion server-side — nobody else will read it,
 	// and onFinish (persist, extraction, endTurn) only runs when it drains.
+	if (res.status === 503) {
+		const body = await res.json().catch(() => null) as { code?: unknown } | null;
+		const code = typeof body?.code === "string"
+			? body.code
+			: res.headers.get("x-lh-sync-hold") === "1"
+				? "sync_hold"
+				: undefined;
+		return code ? { status: res.status, code } : res.status;
+	}
 	await res.arrayBuffer().catch(() => undefined);
 	return res.status;
 });
@@ -298,7 +307,7 @@ export async function handleChatInput(
 	const activeSyncHold = getSyncHold();
 	if (activeSyncHold) {
 		const err = new SyncHoldError(activeSyncHold);
-		return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503 });
+		return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503, headers: { "x-lh-sync-hold": "1" } });
 	}
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
 	const initialRecord = stores.chatStore.getChat(chatId);
@@ -619,7 +628,7 @@ export async function handleChatInput(
 		workRelease = beginWork("turn", chatId);
 	} catch (err) {
 		if (isSyncHoldError(err)) {
-			return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503 });
+			return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503, headers: { "x-lh-sync-hold": "1" } });
 		}
 		throw err;
 	}
@@ -1015,7 +1024,7 @@ export async function handleChatInput(
 			},
 			onSettleError: settlementErrorText,
 			onSettleFailure: (error, reportedErrorText) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (preparation && !preparation.isCurrent()) { releaseWork(); return; }
 				let nativeFailures;
 				if (nativeAcp) {
 					void closeLiveAcpSession(chatId);
@@ -1037,7 +1046,7 @@ export async function handleChatInput(
 				settleSteers(chatId, persisted, true, constructed);
 			},
 			onFinish: (turnMessages, isAborted) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (preparation && !preparation.isCurrent()) { releaseWork(); return; }
 				// Wave B: append only messages past the temporary agent prefix.
 				// Retry's saved record still includes its earlier failed attempts.
 				// Unadmitted reference entries cannot become delivery watermarks

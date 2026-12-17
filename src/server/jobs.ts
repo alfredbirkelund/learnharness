@@ -82,7 +82,8 @@ import type { Agent } from "@earendil-works/pi-agent-core";
  *  Wave C: the input is the IDLE WAKE — every queued marker as the turn's
  *  input appends (the handler appends them natively under the wake's own
  *  turn claim; one composition for every turn). */
-export type TurnRunner = (chatId: string, input: TurnInput) => Promise<number>;
+export type TurnRunnerResult = number | { readonly status: number; readonly code?: string };
+export type TurnRunner = (chatId: string, input: TurnInput) => Promise<TurnRunnerResult>;
 
 /** Re-runs a job's sub-agent loop (crash recovery for orphaned jobs). */
 export type JobRespawn = (jobId: string) => void;
@@ -615,14 +616,16 @@ async function pump(chatId: string): Promise<void> {
 			// Fire the wake with cargo still registered. A 409 releases its
 			// vehicle flag and retries after the existing backoff, without
 			// appending another registry entry.
-			const status = await s.turnRunner(chatId, { type: "steers", steers }).catch((err: unknown) => {
+			const rawResult = await s.turnRunner(chatId, { type: "steers", steers }).catch((err: unknown) => {
 				console.error(`[steer ${steers.map((x) => x.id).join(",")}] wake turn crashed:`, err);
-				return -1;
+				return -1 as const;
 			});
+			const status = typeof rawResult === "number" ? rawResult : rawResult.status;
+			const resultCode = typeof rawResult === "number" ? undefined : rawResult.code;
 			const saved = stores.chatStore.getChat(chatId);
 			if (saved) noteSteersDurable(chatId, saved.messages);
 			const owned = fire.filter((entry) => s.queues.get(chatId)?.includes(entry));
-			if (status === 403 || status === 409 || (status === 503 && isSyncHeld())) {
+			if (status === 403 || status === 409 || (status === 503 && (resultCode === "sync_hold" || isSyncHeld()))) {
 				for (const entry of owned) { entry.waking = false; entry.wakeAgent = undefined; }
 				if (status === 403) { parked = true; return; }
 				await delay(RETRY_BACKOFF_MS[Math.min(attempt++, RETRY_BACKOFF_MS.length - 1)]!);

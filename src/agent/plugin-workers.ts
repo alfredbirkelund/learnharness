@@ -341,20 +341,20 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			catch (error) { acceptanceError = new Error(`Plugin task acceptance storage failed: ${text(error)}`); throw acceptanceError; }
 			const t: Task = { record, controller: new AbortController(), listeners: new Set(), waiters: new Set() }; tasks.set(record.id, t);
 			if (options.timeoutMs !== undefined) {
+				const finishOnTimeout = () => {
+					if (disposed || terminal(t.record) || !expired(t)) return;
+					if (isSyncHeld()) {
+						deferUntilHoldReleased(finishOnTimeout);
+						return;
+					}
+					try { finish(t, "failed", timeoutError); } catch { /* Storage poison is exposed to waiters. */ }
+				};
 				const schedule = () => {
 					const remaining = options.timeoutMs! - (Date.now() - Date.parse(record.createdAt));
 					t.timer = setTimeout(() => {
 						if (terminal(t.record)) return;
 						if (!expired(t)) { schedule(); return; }
-						if (isSyncHeld()) {
-							deferUntilHoldReleased(() => {
-								if (!terminal(t.record) && expired(t)) {
-									try { finish(t, "failed", timeoutError); } catch { /* Storage poison is exposed to waiters. */ }
-								}
-							});
-							return;
-						}
-						try { finish(t, "failed", timeoutError); } catch { /* Storage poison is exposed to waiters. */ }
+						finishOnTimeout();
 					}, Math.max(0, Math.min(2147483647, remaining)));
 					t.timer.unref?.();
 				};
