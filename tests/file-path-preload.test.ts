@@ -78,11 +78,12 @@ describe("path-only preload bridge", () => {
 		const f = fixture(() => "");
 		assert.deepEqual(Object.keys(f.bridge).sort(), [
 			"chatgpt", "checkForUpdates", "chooseAttachmentFolder", "dismissStartupMessage", "displayCapture", "expandWindow", "getPathForFile", "getUpdateState", "getZoom",
-			"installUpdate", "miniHud", "onOpenSettings", "onUpdateStatus", "onZoom", "openPluginsFolder", "platform", "setAppearance", "subscriptions", "takeStartupMessage", "uiPreferences", "wakeWord",
+			"installUpdate", "miniHud", "onOpenSettings", "onUpdateStatus", "onZoom", "openPluginsFolder", "platform", "setAppearance", "subscriptions", "sync", "takeStartupMessage", "uiPreferences", "wakeWord",
 		]);
 		assert.deepEqual(Object.keys(f.bridge.displayCapture as object).sort(), ["capabilities", "clearSelectedSource", "listSources", "selectSource"]);
 		assert.deepEqual(Object.keys(f.bridge.wakeWord as object).sort(), ["feedPcm", "onDetected", "onPtt", "setPhrase", "setPttShortcut", "start", "status", "stop"]);
 		assert.deepEqual(Object.keys(f.bridge.miniHud as object).sort(), ["action", "close", "focusMain", "getState", "onAction", "onState", "open", "syncState", "toggle"]);
+		assert.deepEqual(Object.keys(f.bridge.sync as object).sort(), ["onReloaded", "openExternalAuth", "status"]);
 		assert.deepEqual(Object.keys(f.bridge.uiPreferences as object).sort(), ["read", "write"]);
 		assert.equal(f.bridge.platform, "darwin");
 		for (const name of ["webUtils", "ipcRenderer", "electron", "fs", "require", "readFile", "writeFile", "uploadFile", "openPath"]) {

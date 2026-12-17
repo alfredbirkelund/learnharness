@@ -52,6 +52,7 @@ import {
 } from "../core/settings-resolution.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope, ROLE_SLOT, type ModelSlotName, type ProviderKeyMissing } from "../core/settings.ts";
 import { beginTurn, endTurn, isTurnRunning } from "./turn-liveness.ts";
+import { beginWork, getSyncHold, isSyncHoldError, SyncHoldError } from "../core/sync-hold.ts";
 import { claimPreparingTurn, type TurnPreparation } from "./turn-preparation.ts";
 import { applyParkedDismissal } from "./dismissal-park.ts";
 import { sideConversationEntries } from "../core/side-chat.ts";
@@ -228,6 +229,15 @@ setTurnRunner(async (chatId, input) => {
 	const res = await handleChatInput(chatId, input);
 	// Drive the stream to completion server-side — nobody else will read it,
 	// and onFinish (persist, extraction, endTurn) only runs when it drains.
+	if (res.status === 503) {
+		const body = await res.json().catch(() => null) as { code?: unknown } | null;
+		const code = typeof body?.code === "string"
+			? body.code
+			: res.headers.get("x-lh-sync-hold") === "1"
+				? "sync_hold"
+				: undefined;
+		return code ? { status: res.status, code } : res.status;
+	}
 	await res.arrayBuffer().catch(() => undefined);
 	return res.status;
 });
@@ -302,6 +312,11 @@ export async function handleChatInput(
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
 ): Promise<Response> {
+	const activeSyncHold = getSyncHold();
+	if (activeSyncHold) {
+		const err = new SyncHoldError(activeSyncHold);
+		return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503, headers: { "x-lh-sync-hold": "1" } });
+	}
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
 	const initialRecord = stores.chatStore.getChat(chatId);
 	if (!initialRecord) {
@@ -597,16 +612,34 @@ export async function handleChatInput(
 	// input is the only steer appender; in-run delivery rides pi's own
 	// follow-up queue and never builds an input event at all.
 	let preparation: TurnPreparation | undefined;
+	let workRelease: (() => void) | undefined;
 	let turnClaimed = false;
 	let handedOff = false;
 	let inputSaved = false;
+	const releaseWork = () => {
+		const release = workRelease;
+		workRelease = undefined;
+		release?.();
+	};
 	const releaseOwnership = () => {
-		if (preparation) preparation.finish();
-		else { endTurn(chatId); unregisterTurn(chatId); }
+		try {
+			if (preparation) preparation.finish();
+			else { endTurn(chatId); unregisterTurn(chatId); }
+		} finally {
+			releaseWork();
+		}
 	};
 	// The entire owned region includes grading, persistence and construction.
 	// Every pre-handoff exit closes waiting views and releases its own claim.
 	try {
+	try {
+		workRelease = beginWork("turn", chatId);
+	} catch (err) {
+		if (isSyncHoldError(err)) {
+			return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503, headers: { "x-lh-sync-hold": "1" } });
+		}
+		throw err;
+	}
 	let appends;
 	try {
 		assertPluginQuestionInputAllowed(record.messages, input);
@@ -999,7 +1032,7 @@ export async function handleChatInput(
 			},
 			onSettleError: settlementErrorText,
 			onSettleFailure: (error, reportedErrorText) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (preparation && !preparation.isCurrent()) { releaseWork(); return; }
 				let nativeFailures;
 				if (nativeAcp) {
 					void closeLiveAcpSession(chatId);
@@ -1021,7 +1054,7 @@ export async function handleChatInput(
 				settleSteers(chatId, persisted, true, constructed);
 			},
 			onFinish: (turnMessages, isAborted) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (preparation && !preparation.isCurrent()) { releaseWork(); return; }
 				// Wave B: append only messages past the temporary agent prefix.
 				// Retry's saved record still includes its earlier failed attempts.
 				// Unadmitted reference entries cannot become delivery watermarks
@@ -1179,6 +1212,8 @@ export async function handleChatInput(
 				if (!preparation || preparation.isCurrent()) unregisterLiveAgent(chatId);
 				releaseOwnership();
 			}
+		} else if (!handedOff) {
+			releaseWork();
 		}
 	}
 }

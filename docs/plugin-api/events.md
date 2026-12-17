@@ -70,6 +70,16 @@ export interface ServerEvents {
         topic: string;
         data?: unknown;
     };
+    "sync-hold-changed": {
+        held: boolean;
+        owner?: string;
+        reason?: string;
+    };
+    "sync-reloaded": {
+        timestamp: string;
+        reason?: string;
+        changedFiles?: string[];
+    };
 }
 ```
 
@@ -98,6 +108,14 @@ export interface ServerEvents {
 - ["plugin-message".pluginId](#serverevents-plugin-messagepluginid)
 - ["plugin-message".topic](#serverevents-plugin-messagetopic)
 - ["plugin-message".data](#serverevents-plugin-messagedata)
+- ["sync-hold-changed"](#serverevents-sync-hold-changed)
+- ["sync-hold-changed".held](#serverevents-sync-hold-changedheld)
+- ["sync-hold-changed".owner](#serverevents-sync-hold-changedowner)
+- ["sync-hold-changed".reason](#serverevents-sync-hold-changedreason)
+- ["sync-reloaded"](#serverevents-sync-reloaded)
+- ["sync-reloaded".timestamp](#serverevents-sync-reloadedtimestamp)
+- ["sync-reloaded".reason](#serverevents-sync-reloadedreason)
+- ["sync-reloaded".changedFiles](#serverevents-sync-reloadedchangedfiles)
 
 ### ServerEvents "turn-started"
 
@@ -287,6 +305,66 @@ topic: string;
 
 ```ts
 data?: unknown;
+```
+
+### ServerEvents "sync-hold-changed"
+
+Exclusive sync hold state changed (acquired or released).
+
+```ts
+"sync-hold-changed": {
+    held: boolean;
+    owner?: string;
+    reason?: string;
+};
+```
+
+### ServerEvents "sync-hold-changed".held
+
+```ts
+held: boolean;
+```
+
+### ServerEvents "sync-hold-changed".owner
+
+```ts
+owner?: string;
+```
+
+### ServerEvents "sync-hold-changed".reason
+
+```ts
+reason?: string;
+```
+
+### ServerEvents "sync-reloaded"
+
+Learning data changed on disk after a sync pull; open views should refresh.
+
+```ts
+"sync-reloaded": {
+    timestamp: string;
+    reason?: string;
+    changedFiles?: string[];
+};
+```
+
+### ServerEvents "sync-reloaded".timestamp
+
+```ts
+timestamp: string;
+```
+
+### ServerEvents "sync-reloaded".reason
+
+```ts
+reason?: string;
+```
+
+### ServerEvents "sync-reloaded".changedFiles
+
+```ts
+changedFiles?: string[];
 ```
 
 ## ServerEventType

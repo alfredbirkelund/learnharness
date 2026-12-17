@@ -13,6 +13,7 @@ import type { PiEngine } from "./models.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
 
 import { QUESTION_TOOLS } from "../core/pending.ts";
+import { beginWork } from "../core/sync-hold.ts";
 import { sameAntigravityResume, type AntigravityResumeReference, type StoredPluginAgentRecord } from "../core/antigravity-resume.ts";
 import type { PluginAgentRecordStore } from "../core/ports.ts";
 export type { PluginAgentRecordStore } from "../core/ports.ts";
@@ -245,7 +246,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 		}
 		commit(s, { ...s.record, status: s.record.pending.length ? "waiting" : "interrupted", error: "Run cancelled" });
 	};
-	const launch = (s: Session, d: PluginAgentDefinition, purpose: PluginCallPurpose, inputStart: number, staged?: StagedNativeAnswer) => {
+	const launch = (s: Session, d: PluginAgentDefinition, purpose: PluginCallPurpose, inputStart: number, staged?: StagedNativeAnswer, releaseWork?: () => void) => {
 		const run: Run = { controller: new AbortController(), native: d.model.provider === ANTIGRAVITY_PROVIDER, cancelled: false, staged };
 		s.run = run; // Reserve the writer before engine resolution or any other await.
 		const active = () => {
@@ -421,6 +422,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			} finally {
 				if (s.run === run) s.run = undefined;
 				if (!disposed) { s.partial = undefined; notify(s); }
+				releaseWork?.();
 			}
 		})();
 	};
@@ -471,7 +473,12 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			const now = new Date().toISOString();
 			const s: Session = { listeners: new Set(), record: { version: 1, id: randomUUID(), definitionId,
 				createdAt: now, updatedAt: now, messages: [], pending: [], status: "idle", acceptedInputs: [] } };
-			commit(s, s.record);
+			const releaseWork = beginWork("plugin-agent", s.record.id);
+			try {
+				commit(s, s.record);
+			} finally {
+				releaseWork();
+			}
 			sessions.set(s.record.id, s);
 			return snapshot(s);
 		},
@@ -486,9 +493,16 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			const native = d.model.provider === ANTIGRAVITY_PROVIDER;
 			if (native) assertCurrentRecord(s);
 			const inputStart = canonicalHistory(s.record.messages).length;
-			accepted(s, options, { status: "running", messages: [...s.record.messages, { role: "user", content: text, timestamp: Date.now() }] }, native);
-			launch(s, d, options.purpose ?? "user", inputStart);
-			return snapshot(s);
+			const releaseWork = beginWork("plugin-agent", s.record.id);
+			let launched = false;
+			try {
+				accepted(s, options, { status: "running", messages: [...s.record.messages, { role: "user", content: text, timestamp: Date.now() }] }, native);
+				launch(s, d, options.purpose ?? "user", inputStart, undefined, releaseWork);
+				launched = true;
+				return snapshot(s);
+			} finally {
+				if (!launched) releaseWork();
+			}
 		},
 		async answer(id, toolCallId, value, options) {
 			const s = session(id); callIdentifier(toolCallId);
@@ -535,21 +549,36 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 				const stagedMessages = clone(messages);
 				const stagedOptions = { requestId: options.requestId, purpose: options.purpose };
 				const baseRecord = s.record;
+				const releaseWork = beginWork("plugin-agent", s.record.id);
 				return new Promise<PluginAgentSnapshot>((resolve, reject) => {
-					launch(s, d, stagedOptions.purpose ?? "user", inputStart, {
-						proof: nativeInput, preparedInput, messages: stagedMessages, committed: false, reject,
-						accept: observed => {
-							if (s.record !== baseRecord || !sameAntigravityResume(s.record.antigravityResume, observed)) throw new Error("External input changed before admission");
-							requirePendingAuthority(s, d);
-							accepted(s, stagedOptions, { messages: stagedMessages, pending: [], status: "running", antigravityResume: undefined });
-							resolve(snapshot(s));
-						},
-					});
+					try {
+						launch(s, d, stagedOptions.purpose ?? "user", inputStart, {
+							proof: nativeInput, preparedInput, messages: stagedMessages, committed: false, reject,
+							accept: observed => {
+								if (s.record !== baseRecord || !sameAntigravityResume(s.record.antigravityResume, observed)) throw new Error("External input changed before admission");
+								requirePendingAuthority(s, d);
+								accepted(s, stagedOptions, { messages: stagedMessages, pending: [], status: "running", antigravityResume: undefined });
+								resolve(snapshot(s));
+							},
+						}, releaseWork);
+					} catch (error) {
+						releaseWork();
+						reject(error);
+					}
 				});
 			}
-			accepted(s, options, { messages, pending: remaining, status: remaining.length ? "waiting" : "running" });
-			if (!remaining.length) launch(s, d, options.purpose ?? "user", canonicalHistory(messages).length - 1);
-			return snapshot(s);
+			const releaseWork = beginWork("plugin-agent", s.record.id);
+			let launched = false;
+			try {
+				accepted(s, options, { messages, pending: remaining, status: remaining.length ? "waiting" : "running" });
+				if (!remaining.length) {
+					launch(s, d, options.purpose ?? "user", canonicalHistory(messages).length - 1, undefined, releaseWork);
+					launched = true;
+				}
+				return snapshot(s);
+			} finally {
+				if (!launched) releaseWork();
+			}
 		},
 		async run(id, options) {
 			const s = session(id);
@@ -564,9 +593,16 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 				assertCurrentRecord(s);
 				inputStart = nativeRunInputStart(s.record.messages);
 			}
-			accepted(s, options, { status: "running" }, native);
-			launch(s, d, options.purpose ?? "background", inputStart);
-			return snapshot(s);
+			const releaseWork = beginWork("plugin-agent", s.record.id);
+			let launched = false;
+			try {
+				accepted(s, options, { status: "running" }, native);
+				launch(s, d, options.purpose ?? "background", inputStart, undefined, releaseWork);
+				launched = true;
+				return snapshot(s);
+			} finally {
+				if (!launched) releaseWork();
+			}
 		},
 		abort(id) { open(); cancel(session(id)); },
 		subscribe(id, listener) {

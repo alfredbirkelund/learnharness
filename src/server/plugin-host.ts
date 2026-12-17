@@ -10,7 +10,7 @@ import type { PluginQuestionVariant } from "../core/plugin-questions.ts";
 import type { NativePluginQuestionDefinition } from "../agent/plugin-question-tools.ts";
 import { preparePluginProblemType, createPluginProblemParameters, type NativePluginProblemDefinition } from "../core/plugin-problems.ts";
 import type { NativePluginProblemContribution } from "../agent/plugin-problem-tools.ts";
-import type { PluginAgentKind, PluginBackendContext, PluginBackendModule, PluginCleanup, PluginFrontendContext, PluginInfo, PluginInference, PluginInstructions, PluginLearningData, PluginManifest, PluginNotification, PluginToolContext, PluginTools } from "../core/plugins.ts";
+import type { PluginAgentKind, PluginBackendContext, PluginBackendModule, PluginCleanup, PluginFrontendContext, PluginHostServices, PluginInfo, PluginInference, PluginInstructions, PluginLearningData, PluginLifecycleContext, PluginManifest, PluginNotification, PluginToolContext, PluginTools } from "../core/plugins.ts";
 import type { PluginAgentService } from "../core/plugin-agents.ts";
 import type { PluginWorkerService } from "../core/plugin-workers.ts";
 import type { ServerEvent } from "../core/events.ts";
@@ -48,6 +48,8 @@ export interface PluginHostDependencies {
 		learning: PluginLearningData; inference: PluginInference; agents: PluginAgentService; workers: PluginWorkerService;
 		createBackgroundTool: PluginBackendContext["createBackgroundTool"];
 	};
+	/** Optional additive v1 host sync/lifecycle services exposed on ctx.host. */
+	createHostServices?: (info: { manifest: PluginManifest; directory: string; dataDirectory: string; signal: AbortSignal; cleanup: (fn: PluginCleanup) => void }) => PluginHostServices;
 	/** One process-wide pure converter; no backend services are needed for uploads. */
 	convertDocument?: (request: Request, signal: AbortSignal) => ReturnType<PluginFrontendContext["documents"]["toMarkdown"]>;
 	onChange?: (communityEnabled: boolean) => void;
@@ -375,10 +377,12 @@ export function createPluginHost(deps: PluginHostDependencies) {
 				pluginRoot(pkg.rootDirectory);
 				const dataDirectory = safePluginDataDirectory(directory, manifest.id, coreData, true)!;
 				const services = deps.createServices({ manifest, directory: pkg.directory, dataDirectory, signal: activation.controller.signal, cleanup });
+				const hostServices = deps.createHostServices?.({ manifest, directory: pkg.directory, dataDirectory, signal: activation.controller.signal, cleanup });
 				cleanup(() => services.agents.dispose());
 				cleanup(() => services.workers.dispose());
 				const ctx: PluginBackendContext = {
 					manifest, directory: pkg.directory, dataDirectory, signal: activation.controller.signal, cleanup, ...services,
+					...(hostServices ? { host: hostServices } : {}),
 					createBackgroundTool(context, definition) { requireLive(); return services.createBackgroundTool(context, definition); },
 					registerInstructions(contribution: PluginInstructions) {
 						requireLive();
@@ -1428,6 +1432,48 @@ export function createPluginHost(deps: PluginHostDependencies) {
 			const bytes = pkg.files.get(file);
 			if (!bytes) throw new PluginHostError(404, "Unknown plugin asset");
 			return { bytes: Uint8Array.from(bytes), contentType: mimeTypes[path.extname(file).toLowerCase()] ?? "application/octet-stream" };
+		},
+		async runBeforeQuit(signal: AbortSignal, createLifecycleContext?: (pkg: { id: string; directory: string; dataDirectory: string; signal: AbortSignal }) => PluginLifecycleContext): Promise<void> {
+			if (disposed) return;
+			const active = [...packages.values()].filter(pkg => pkg.info.enabled && pkg.activation?.ready && typeof pkg.backend?.beforeQuit === "function");
+			for (const pkg of active) {
+				if (signal.aborted) break;
+				const cleanups: PluginCleanup[] = [];
+				try {
+					const dataDirectory = safePluginDataDirectory(directory, pkg.info.id, coreData, true)!;
+					const hostServices = deps.createHostServices?.({
+						manifest: pkg.info.manifest!,
+						directory: pkg.directory,
+						dataDirectory,
+						signal,
+						cleanup: (fn) => { cleanups.push(fn); },
+					});
+					const lifecycleCtx: PluginLifecycleContext = createLifecycleContext
+						? createLifecycleContext({ id: pkg.info.id, directory: pkg.directory, dataDirectory, signal })
+						: {
+								dataDir: path.resolve(directory, ".."),
+								directory: pkg.directory,
+								dataDirectory,
+								signal,
+								...(hostServices ? { host: hostServices } : {}),
+								checkDataFormat: (dir?: string) => {
+									if (!hostServices) throw new Error("Host data-format check unavailable");
+									return hostServices.checkDataFormat(dir);
+								},
+								getSyncSecret: (key: string) => hostServices ? hostServices.getSyncSecret(key) : Promise.resolve(null),
+								setSyncSecret: (key: string, value: string) => hostServices ? hostServices.setSyncSecret(key, value) : Promise.reject(new Error("Sync secret storage unavailable")),
+								hasSyncSecret: (key: string) => hostServices ? hostServices.hasSyncSecret(key) : Promise.resolve(false),
+								deleteSyncSecret: (key: string) => hostServices ? hostServices.deleteSyncSecret(key) : Promise.resolve(false),
+							};
+					await pkg.backend!.beforeQuit!(lifecycleCtx);
+				} catch (error) {
+					console.error(`[plugins] beforeQuit failed for ${pkg.info.id}:`, error);
+				} finally {
+					for (const fn of cleanups.splice(0).reverse()) {
+						try { await fn(); } catch { /* isolate quit cleanup */ }
+					}
+				}
+			}
 		},
 		dispose(): Promise<void> {
 			if (disposing) return disposing;

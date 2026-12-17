@@ -8,6 +8,7 @@ import type { PluginInferenceOptions } from "../core/plugins.ts";
 import type { PluginTaskError, PluginTaskOutcome, PluginTaskRecord, PluginTaskSnapshot, PluginWorkerContext, PluginWorkerDefinition, PluginWorkerService, PluginWorkerStartOptions } from "../core/plugin-workers.ts";
 import { validatePluginInferenceOptions, validatePluginSchema } from "../core/plugin-validation.ts";
 import { accumulateJobUsage, piUsageToStep } from "../core/contracts/jobs.ts";
+import { assertNotSyncHeld, beginWork, isSyncHeld, isSyncHoldError, onSyncHoldReleased } from "../core/sync-hold.ts";
 import type { PiEngine } from "./models.ts";
 import { usageWasAdmitted } from "./subscription-request-cycle.ts";
 import { runSubagent } from "./subagents/pi-run.ts";
@@ -90,6 +91,7 @@ interface Task {
 export function createPluginWorkerService(deps: PluginWorkerServiceDeps): PluginWorkerService {
 	const definitions = new Map<string, PluginWorkerDefinition>();
 	const tasks = new Map<string, Task>();
+	const deferredHoldCleanups = new Set<() => void>();
 	let disposed = false;
 	let acceptanceError: Error | undefined;
 	const open = () => { if (acceptanceError) throw acceptanceError; if (disposed || deps.signal?.aborted) throw new Error("Plugin workers are disabled or disposed"); };
@@ -157,7 +159,46 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 	};
 	const expired = (t: Task) => t.record.timeoutMs !== undefined && Date.now() - Date.parse(t.record.createdAt) >= t.record.timeoutMs;
 	const timeoutError: PluginTaskError = { code: "timeout", message: "Worker task timed out" };
+	const deferUntilHoldReleased = (fn: () => void) => {
+		if (disposed) return;
+		let off: (() => void) | undefined;
+		const run = () => {
+			if (off) {
+				off();
+				deferredHoldCleanups.delete(off);
+				off = undefined;
+			}
+			if (disposed) return;
+			fn();
+		};
+		off = onSyncHoldReleased(run);
+		deferredHoldCleanups.add(off);
+		if (!isSyncHeld()) run();
+	};
 	const execute = async (t: Task, d: PluginWorkerDefinition) => {
+		if (disposed || t.closed || terminal(t.record)) return;
+		if (isSyncHeld()) {
+			deferUntilHoldReleased(() => {
+				if (!disposed && !t.closed && !terminal(t.record)) {
+					queueMicrotask(() => { void execute(t, d); });
+				}
+			});
+			return;
+		}
+		let releaseWork: (() => void) | undefined;
+		try {
+			releaseWork = beginWork("plugin-worker", t.record.id);
+		} catch (error) {
+			if (isSyncHoldError(error)) {
+				deferUntilHoldReleased(() => {
+					if (!disposed && !t.closed && !terminal(t.record)) {
+						queueMicrotask(() => { void execute(t, d); });
+					}
+				});
+				return;
+			}
+			throw error;
+		}
 		const active = () => {
 			if (disposed || t.closed || t.poisoned || t.controller.signal.aborted || t.record.status !== "running") throw t.poisoned ?? new Error("Task is no longer running");
 			if (expired(t)) { finish(t, "failed", timeoutError); throw new Error(timeoutError.message); }
@@ -268,7 +309,9 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			}
 		} finally {
 			if (t.flush) clearTimeout(t.flush); t.flush = undefined; t.partial = undefined;
-			t.closed = true; notify(t);
+			t.closed = true;
+			releaseWork?.();
+			notify(t);
 		}
 	};
 	const service: PluginWorkerService = {
@@ -281,7 +324,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			return () => { if (definitions.get(d.id) !== d) return; definitions.delete(d.id); for (const t of tasks.values()) if (t.record.definitionId === d.id && !terminal(t.record)) finish(t, "interrupted", { code: "interrupted", message: "Worker definition unregistered" }); };
 		},
 		start(definitionId, input) {
-			open(); id(definitionId, "worker id");
+			open(); assertNotSyncHeld(); id(definitionId, "worker id");
 			const options = acceptedOptions(input);
 			const existing = [...tasks.values()].find(t => t.record.requestId === options.requestId);
 			if (existing) {
@@ -298,12 +341,20 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			catch (error) { acceptanceError = new Error(`Plugin task acceptance storage failed: ${text(error)}`); throw acceptanceError; }
 			const t: Task = { record, controller: new AbortController(), listeners: new Set(), waiters: new Set() }; tasks.set(record.id, t);
 			if (options.timeoutMs !== undefined) {
+				const finishOnTimeout = () => {
+					if (disposed || terminal(t.record) || !expired(t)) return;
+					if (isSyncHeld()) {
+						deferUntilHoldReleased(finishOnTimeout);
+						return;
+					}
+					try { finish(t, "failed", timeoutError); } catch { /* Storage poison is exposed to waiters. */ }
+				};
 				const schedule = () => {
 					const remaining = options.timeoutMs! - (Date.now() - Date.parse(record.createdAt));
 					t.timer = setTimeout(() => {
 						if (terminal(t.record)) return;
 						if (!expired(t)) { schedule(); return; }
-						try { finish(t, "failed", timeoutError); } catch { /* Storage poison is exposed to waiters. */ }
+						finishOnTimeout();
 					}, Math.max(0, Math.min(2147483647, remaining)));
 					t.timer.unref?.();
 				};
@@ -336,6 +387,8 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 		cancel(key) { const t = task(key); if (!terminal(t.record)) finish(t, "cancelled", { code: "cancelled", message: "Task cancelled" }); },
 		async dispose() {
 			if (disposed) return;
+			for (const off of [...deferredHoldCleanups]) off();
+			deferredHoldCleanups.clear();
 			let failure: unknown;
 			for (const t of tasks.values()) {
 				try { if (!terminal(t.record)) finish(t, "interrupted", { code: "interrupted", message: "Task interrupted by plugin disposal" }); } catch (error) { failure ??= error; }

@@ -46,6 +46,7 @@ import {
 	type LhMarkerMessage,
 } from "../core/index.ts";
 import { emit } from "../core/events.ts";
+import { beginWork, isSyncHeld } from "../core/sync-hold.ts";
 import type { ChatStore } from "../core/ports.ts";
 import type { PiEngine } from "../agent/models.ts";
 import { runSubagent } from "../agent/subagents/pi-run.ts";
@@ -189,6 +190,21 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 	// may claim ownership while ensureCompacted awaits the structural gate.
 	// There is no await between this check and starting the summary; an
 	// already-running compaction is still awaited by every preflight.
+	if (isTurnRunning(chatId) || isSyncHeld()) return;
+	let releaseWork: (() => void) | undefined;
+	try {
+		releaseWork = beginWork("compaction", chatId);
+	} catch {
+		return;
+	}
+	try {
+		await compactUnderWorkLease(deps, chatId);
+	} finally {
+		releaseWork();
+	}
+}
+
+async function compactUnderWorkLease(deps: CompactionDeps, chatId: string): Promise<void> {
 	if (isTurnRunning(chatId)) return;
 	const record = deps.chatStore.getChat(chatId);
 	if (!record) return;

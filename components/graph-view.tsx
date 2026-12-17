@@ -1213,6 +1213,11 @@ export function GraphView({
 		if (gone && prevRunIds.current.size > 0) refreshCosts();
 		prevRunIds.current = new Set(pipelineRuns.map((r) => r.id));
 	}, [pipelineRuns, refreshCosts]);
+	useServerEvent("sync-reloaded", () => {
+		setRefreshTick((t) => t + 1);
+		refreshCosts();
+		readPipelineStatus();
+	});
 
 	/* Deletion refresh (wave 6 chunk A): the DELETE /api/chats/:id response
 	   carries the new graphRevision, and the sidebar (which owns the delete

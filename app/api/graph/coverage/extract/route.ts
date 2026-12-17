@@ -9,7 +9,7 @@
  * checkpoints coverage per successful batch; later failures are reflected
  * in session coverage.
  */
-import { ModelsNotConfiguredError, ProviderKeyMissingError } from "@/src/core";
+import { isSyncHoldError, ModelsNotConfiguredError, ProviderKeyMissingError } from "@/src/core";
 import {
 	extraction,
 	ExtractionStageUnavailableError,
@@ -63,6 +63,9 @@ export async function POST(request: Request) {
 		}
 		if (err instanceof ProviderKeyMissingError) {
 			return Response.json(err.envelope, { status: 503 });
+		}
+		if (isSyncHoldError(err)) {
+			return Response.json({ error: err.message, code: err.code, hold: err.hold }, { status: 503 });
 		}
 		if (err instanceof ExtractionStageUnavailableError) {
 			return Response.json({ error: err.message, code: "model_unavailable" }, { status: 503 });

@@ -148,6 +148,15 @@ contextBridge.exposeInMainWorld("lh", {
 			return () => ipcRenderer.removeListener("lh:subscriptions:changed", listener);
 		},
 	},
+	sync: {
+		status: () => ipcRenderer.invoke("lh:sync:status"),
+		openExternalAuth: (targetUrl) => ipcRenderer.invoke("lh:sync:open-external-auth", targetUrl),
+		onReloaded: (cb) => {
+			const listener = (_event, info) => cb(info);
+			ipcRenderer.on("lh:sync:reloaded", listener);
+			return () => ipcRenderer.removeListener("lh:sync:reloaded", listener);
+		},
+	},
 	expandWindow: (minimumCssWidth) => minimumCssWidth === undefined ? ipcRenderer.send("lh:expand-window") : ipcRenderer.send("lh:expand-window", minimumCssWidth),
 	setAppearance: (a) => ipcRenderer.send("lh:appearance", a),
 	onZoom: (cb) => {
