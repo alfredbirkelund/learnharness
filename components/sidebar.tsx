@@ -81,6 +81,13 @@ declare global {
 			chooseAttachmentFolder?: () => Promise<string | null>;
 			/** Open only the app-owned community plugins directory. */
 			openPluginsFolder?: () => Promise<void>;
+			/** Opt-in desktop display/window capture bridge for plugins and renderer features. */
+			displayCapture?: {
+				capabilities: () => Promise<{ available: boolean; platform: string; useSystemPicker: boolean; canListSources: boolean }>;
+				listSources: () => Promise<Array<{ id: string; name: string; kind: "screen" | "window"; displayId: string; thumbnailDataUrl: string }>>;
+				selectSource: (sourceId: string) => Promise<{ ok: true; sourceId: string; expiresAt: number }>;
+				clearSelectedSource: () => Promise<{ ok: true }>;
+			};
 			/** Host-owned device UI preferences. Not a plugin API. */
 			uiPreferences?: DesktopUIPreferences;
 			/** External Next desktop-dev uses the server's web connections. */

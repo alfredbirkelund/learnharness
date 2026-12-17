@@ -24,7 +24,7 @@
  *     would shadow every settings-page key change until restart.
  */
 
-const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell, dialog, screen } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell, dialog, screen, desktopCapturer } = require("electron");
 const { expandAppWindow } = require("./window-expansion.cjs");
 const { pickAttachmentPath } = require("./attachment-picker.cjs");
 const { attachContextMenu } = require("./context-menu.cjs");
@@ -35,6 +35,7 @@ const { attachSubscriptionChild, subscriptionControl } = require("./subscription
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
 const { repointDesktopEntries } = require("./desktop-entry.cjs");
 const { registerUIPreferences } = require("./ui-preferences.cjs");
+const { applyLinuxPipeWireSwitch, createDisplayCaptureController } = require("./display-capture.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
 const { randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
@@ -160,6 +161,7 @@ let subscriptionChild = null;
 let desktopAPISecret = null;
 let reopenWindow = null;
 const trustedAppWindows = new Set();
+const displayCapture = createDisplayCaptureController({ desktopCapturer, platform: process.platform, env: process.env });
 
 // A GUI shell must never die to a stray exception (EPIPE dialogs, a race
 // in an event handler): the window + child server are the product, and
@@ -385,16 +387,28 @@ function createWindow(url, beforeLoad) {
 	// loopback-origin only — Electron's default is auto-approve-everything,
 	// and we do not ship that.
 	// "local-fonts": the appearance section's reading-font picker (2026-09-26).
-	const allowedPermissions = new Set(["media", "clipboard-sanitized-write", "local-fonts"]);
+	// "display-capture": opt-in screen/window capture for loopback app origin.
+	const allowedPermissions = new Set(["media", "display-capture", "clipboard-sanitized-write", "local-fonts"]);
 	const fromOwnOrigin = (origin, permission) =>
 		origin === allowedOrigin() && allowedPermissions.has(permission);
 	session.defaultSession.setPermissionRequestHandler((_wc, permission, callback, details) => {
-		const requestOrigin = details.requestingUrl ? new URL(details.requestingUrl).origin : null;
+		let requestOrigin = null;
+		try {
+			requestOrigin = details.requestingUrl ? new URL(details.requestingUrl).origin : null;
+		} catch {
+			requestOrigin = null;
+		}
 		callback(fromOwnOrigin(requestOrigin, permission));
 	});
 	session.defaultSession.setPermissionCheckHandler((_wc, permission, origin) => {
 		return fromOwnOrigin(origin, permission);
 	});
+	if (typeof session.defaultSession.setDisplayMediaRequestHandler === "function") {
+		session.defaultSession.setDisplayMediaRequestHandler(
+			(request, callback) => displayCapture.handleDisplayMediaRequest(request, callback, { allowedOrigin: allowedOrigin() }),
+			{ useSystemPicker: true },
+		);
+	}
 
 	win.webContents.on("will-navigate", (event, target) => {
 		if (new URL(target).origin !== allowedOrigin()) {
@@ -686,6 +700,9 @@ function installMenu() {
 }
 
 async function main() {
+	// Must run before app.whenReady() so Chromium registers PipeWire capture on Linux.
+	applyLinuxPipeWireSwitch(app, process.platform);
+
 	app.on("window-all-closed", () => {
 		chatgpt?.pause();
 		subscriptions?.pause();
@@ -766,6 +783,7 @@ async function main() {
 	}
 
 	registerUIPreferences({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, profile: app.getPath("userData") });
+	displayCapture.registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, trustedSender });
 
 	// Renderer controls contain no token/URL/code operation. The separate server
 	// child is the only recipient of credential leases over inherited IPC.

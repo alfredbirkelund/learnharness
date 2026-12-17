@@ -31,6 +31,9 @@
  *   (theme wave, 2026-11-04): main sets nativeTheme.themeSource and
  *   repaints the native window background / control overlay to match.
  *
+ *   window.lh.displayCapture — opt-in desktop display/window capture bridge:
+ *   capabilities(), listSources(), selectSource(id), clearSelectedSource().
+ *
  * Channel names are mirrored in Electron main handlers — keep them in sync.
  */
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
@@ -51,6 +54,12 @@ contextBridge.exposeInMainWorld("lh", {
 	getPathForFile: (file) => webUtils.getPathForFile(file),
 	chooseAttachmentFolder: () => ipcRenderer.invoke("lh:attachment:pick", "folder"),
 	openPluginsFolder: () => ipcRenderer.invoke("lh:plugins:open-folder"),
+	displayCapture: {
+		capabilities: () => ipcRenderer.invoke("lh:display-capture:capabilities"),
+		listSources: () => ipcRenderer.invoke("lh:display-capture:list-sources"),
+		selectSource: (sourceId) => ipcRenderer.invoke("lh:display-capture:select-source", sourceId),
+		clearSelectedSource: () => ipcRenderer.invoke("lh:display-capture:clear-source"),
+	},
 	// Host-owned preferences only. Main checks the exact sender and key/codec.
 	uiPreferences: {
 		// One cached snapshot per renderer document, before any layout action.
