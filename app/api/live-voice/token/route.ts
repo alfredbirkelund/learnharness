@@ -1,14 +1,6 @@
 import { mintLiveVoiceToken } from "@/src/server";
 
-export async function GET(req: Request) {
-	const url = new URL(req.url);
-	const result = await mintLiveVoiceToken({
-		provider: url.searchParams.get("provider") ?? undefined,
-		model: url.searchParams.get("model") ?? undefined,
-		voice: url.searchParams.get("voice") ?? undefined,
-	});
-	return Response.json(result, { status: result.status });
-}
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
 
 export async function POST(req: Request) {
 	let body: Record<string, unknown> = {};
@@ -18,12 +10,15 @@ export async function POST(req: Request) {
 			body = parsed as Record<string, unknown>;
 		}
 	} catch {
-		return Response.json({ ok: false, message: "Invalid JSON body." }, { status: 400 });
+		return Response.json(
+			{ ok: false, message: "Invalid JSON body." },
+			{ status: 400, headers: NO_STORE_HEADERS },
+		);
 	}
 	const result = await mintLiveVoiceToken({
 		provider: typeof body.provider === "string" ? body.provider : undefined,
 		model: typeof body.model === "string" ? body.model : undefined,
 		voice: typeof body.voice === "string" ? body.voice : undefined,
 	});
-	return Response.json(result, { status: result.status });
+	return Response.json(result, { status: result.status, headers: NO_STORE_HEADERS });
 }

@@ -36,7 +36,7 @@ import {
 	activeProblemOf,
 	activeProblemOccurrenceOf,
 	concludedByDismissalPair,
-	isSideQuestionMarker,
+	isNeutralTailMarker,
 	danglingQuestionOf,
 	newAnswerResult,
 	newNextMessage,
@@ -399,7 +399,7 @@ export function questionRecoveryAppends(
 export function failedResponseAtEnd(messages: readonly LhMessage[]): Extract<LhMessage, { role: "assistant" }> | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const m = messages[i]!;
-		if (m.role === "custom" && (m.customType === "plan-block" || m.customType === "compaction" || isSideQuestionMarker(m))) continue;
+		if (isNeutralTailMarker(m)) continue;
 		return m.role === "assistant" && m.stopReason === "error" ? m : undefined;
 	}
 	return undefined;
@@ -443,7 +443,7 @@ function failedTail(messages: readonly LhMessage[]): { ids: Set<string>; before:
 	for (; i >= 0; i--) {
 		const m = messages[i]!;
 		if (m.role === "assistant" && m.stopReason === "error") ids.add(m.id);
-		else if (!(m.role === "custom" && (m.customType === "plan-block" || isSideQuestionMarker(m)))) break;
+		else if (!(isNeutralTailMarker(m) && !(m.role === "custom" && m.customType === "compaction"))) break;
 	}
 	return { ids, before: messages[i] };
 }

@@ -62,6 +62,7 @@ const STORAGE_KEY = "lh:sidebar-open";
  */
 import type { ChatGPTControlBridge, MiniHudAction, MiniHudState, NativeSubscriptionControlBridge } from "@/src/core";
 import type { UpdateState } from "@/components/settings/update-settings.tsx";
+import UpdateBanner from "@/components/update-banner";
 import { FilePathDropZone } from "@/components/file-path-drop-zone";
 import type { DesktopUIPreferences } from "@/components/ui-preferences";
 export const SIDEBAR_AUTOCLOSE = 928;
@@ -107,9 +108,9 @@ declare global {
 					ptt: { shortcut: string | null; registered: boolean; active: boolean; reason: string | null };
 					error: string | null;
 				}>;
-				start: (options?: { wakePhrase?: string; threshold?: number; score?: number; modelDir?: string }) => Promise<unknown>;
+				start: (options?: { wakePhrase?: string; threshold?: number; score?: number }) => Promise<unknown>;
 				stop: () => Promise<unknown>;
-				feedPcm: (pcm: Uint8Array | Int16Array | ArrayBuffer) => Promise<{ ok: boolean; running: boolean }>;
+				feedPcm: (pcm: Uint8Array | Int16Array | ArrayBuffer) => Promise<{ ok: boolean; running: boolean; dropped?: boolean }>;
 				setPhrase: (phrase: string) => Promise<unknown>;
 				setPttShortcut: (shortcut: string | null) => Promise<{ shortcut: string | null; registered: boolean; reason: string | null }>;
 				onDetected: (cb: (payload: { keyword: string; timestamp: number }) => void) => () => void;
@@ -1274,6 +1275,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 				<KeyboardShortcuts />
 				<PluginWidgets />
 				<StartupMessage />
+				<UpdateBanner />
 			</SettingsDialogProvider></InteractionLayersProvider>
 		</HostContentRootContext.Provider>
 		</HostRouteLifetimeProvider>

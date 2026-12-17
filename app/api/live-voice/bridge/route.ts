@@ -7,6 +7,6 @@ export async function POST(req: Request) {
 	} catch {
 		return Response.json({ ok: false, error: "Invalid JSON body." }, { status: 400 });
 	}
-	const result = await handleLiveVoiceBridge(body);
+	const result = await handleLiveVoiceBridge(body, { signal: req.signal });
 	return Response.json(result.body, { status: result.status });
 }

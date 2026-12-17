@@ -10,7 +10,6 @@
  *   - Global shortcut registration degrades gracefully on Wayland/OS refusal.
  */
 const { fork } = require("node:child_process");
-const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { trustedSender: defaultTrustedSender } = require("./chatgpt-ipc.cjs");
@@ -20,6 +19,7 @@ const DEFAULT_WAKE_PHRASE = "Socrates";
 const DEFAULT_PTT_SHORTCUT = "CommandOrControl+Shift+Space";
 const REQUEST_TIMEOUT_MS = 10_000;
 const STOP_TIMEOUT_MS = 3_000;
+const HEALTHY_UPTIME_RESET_MS = 60_000;
 const MAX_PCM_CHUNK_BYTES = 16_000 * 2 * 5; // 5s max per IPC chunk
 
 const IPC_CHANNELS = Object.freeze({
@@ -70,12 +70,6 @@ function isKwsModelInstalled(modelDir) {
 	}
 }
 
-/** Verify SHA-256 of an opt-in downloaded KWS artifact before publishing. */
-function verifyFileSha256(filePath, expectedHex) {
-	const hash = createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-	return hash.toLowerCase() === String(expectedHex || "").trim().toLowerCase();
-}
-
 function sanitizeWakePhrase(raw) {
 	if (typeof raw !== "string") return DEFAULT_WAKE_PHRASE;
 	const cleaned = raw.replace(/\s+/g, " ").trim().slice(0, 64);
@@ -94,6 +88,9 @@ function sanitizeShortcut(raw) {
 
 function createWakeWordController({
 	dataDir,
+	modelDir: configuredModelDir = null,
+	resourcesPath = process.resourcesPath,
+	extraModulePaths = null,
 	workerPath = path.join(__dirname, "wake-word-worker.cjs"),
 	globalShortcut = null,
 	forkImpl = fork,
@@ -102,6 +99,8 @@ function createWakeWordController({
 	logger = () => {},
 	allowTestMode = false,
 	maxRestarts = 2,
+	healthyUptimeMs = HEALTHY_UPTIME_RESET_MS,
+	requestTimeoutMs = REQUEST_TIMEOUT_MS,
 } = {}) {
 	let worker = null;
 	let nextId = 1;
@@ -114,14 +113,47 @@ function createWakeWordController({
 	let testFixturePhrase = null;
 	let lastError = null;
 	let restartCount = 0;
+	let healthyTimer = null;
 	let pttShortcut = DEFAULT_PTT_SHORTCUT;
 	let pttRegistered = false;
 	let pttReason = null;
 	let pttActive = false;
 
+	const resolvedModulePaths = Array.isArray(extraModulePaths)
+		? extraModulePaths.filter((p) => typeof p === "string" && p.trim())
+		: typeof resourcesPath === "string" && resourcesPath.trim()
+			? [
+				path.join(resourcesPath, "server", "standalone", "node_modules"),
+				path.join(resourcesPath, "server", "standalone"),
+			]
+			: [];
+
+	const pinnedModelDir = typeof configuredModelDir === "string" && configuredModelDir.trim()
+		? configuredModelDir.trim()
+		: dataDir ? kwsModelDir(dataDir) : null;
+
 	const detectedListeners = new Set();
 	const pttListeners = new Set();
 	let pushContext = null;
+
+	function clearHealthyTimer() {
+		if (healthyTimer !== null) {
+			clearTimeout(healthyTimer);
+			healthyTimer = null;
+		}
+	}
+
+	function scheduleHealthyReset() {
+		clearHealthyTimer();
+		if (healthyUptimeMs <= 0) return;
+		healthyTimer = setTimeout(() => {
+			healthyTimer = null;
+			if (running && worker && !worker.stopping) {
+				restartCount = 0;
+			}
+		}, healthyUptimeMs);
+		healthyTimer.unref?.();
+	}
 
 	function broadcast(channel, payload) {
 		if (!pushContext) return;
@@ -178,6 +210,7 @@ function createWakeWordController({
 		const current = {
 			proc,
 			stopping: false,
+			audioInFlight: false,
 			pending: new Map(),
 			closed: new Promise((resolve) => { resolveClosed = resolve; }),
 		};
@@ -205,8 +238,10 @@ function createWakeWordController({
 		});
 
 		proc.once("close", () => {
+			clearHealthyTimer();
 			const wasUnexpected = !current.stopping && running;
 			current.stopping = true;
+			current.audioInFlight = false;
 			for (const waiter of current.pending.values()) {
 				clearTimeout(waiter.timer);
 				waiter.reject(new Error("Wake-word worker exited"));
@@ -219,12 +254,15 @@ function createWakeWordController({
 				if (restartCount < maxRestarts) {
 					restartCount++;
 					logger(`wake-word: worker crashed, restarting (${restartCount}/${maxRestarts})`);
-					void start({
-						wakePhrase,
-						threshold,
-						score,
-						...(testFixturePhrase ? { testFixturePhrase } : {}),
-					}).catch((err) => {
+					void startInternal(
+						{
+							wakePhrase,
+							threshold,
+							score,
+							...(testFixturePhrase ? { testFixturePhrase } : {}),
+						},
+						{ isRestart: true },
+					).catch((err) => {
 						running = false;
 						workerMode = "idle";
 						lastError = err instanceof Error ? err.message : String(err);
@@ -241,12 +279,14 @@ function createWakeWordController({
 		return current;
 	}
 
-	function callWorker(current, payload, timeoutMs = REQUEST_TIMEOUT_MS) {
+	function callWorker(current, payload, timeoutMs = requestTimeoutMs) {
 		return new Promise((resolve, reject) => {
 			const id = nextId++;
 			const timer = setTimeout(() => {
 				current.pending.delete(id);
-				reject(new Error(`Wake-word worker timed out on ${payload.type}`));
+				const errMsg = `Wake-word worker timed out on ${payload.type}`;
+				terminate(current, errMsg);
+				reject(new Error(errMsg));
 			}, timeoutMs);
 			timer.unref?.();
 			current.pending.set(id, { resolve, reject, timer });
@@ -306,7 +346,7 @@ function createWakeWordController({
 	}
 
 	function status() {
-		const modelDir = dataDir ? kwsModelDir(dataDir) : null;
+		const modelDir = pinnedModelDir;
 		const modelInstalled = modelDir ? isKwsModelInstalled(modelDir) : false;
 		return {
 			running,
@@ -326,13 +366,15 @@ function createWakeWordController({
 		};
 	}
 
-	async function start(options = {}) {
+	async function startInternal(options = {}, { isRestart = false } = {}) {
+		if (!isRestart) {
+			restartCount = 0;
+		}
 		wakePhrase = sanitizeWakePhrase(options.wakePhrase ?? wakePhrase);
 		if (typeof options.threshold === "number" && Number.isFinite(options.threshold)) threshold = options.threshold;
 		if (typeof options.score === "number" && Number.isFinite(options.score)) score = options.score;
-		const requestedModelDir = typeof options.modelDir === "string" && options.modelDir.trim()
-			? options.modelDir.trim()
-			: dataDir ? kwsModelDir(dataDir) : null;
+		// SECURITY: modelDir is strictly pinned by main-process configuration (constructor/dataDir).
+		// Any caller-supplied options.modelDir is ignored so renderers can never redirect native loads.
 		testFixturePhrase = allowTestMode && typeof options.testFixturePhrase === "string" && options.testFixturePhrase.trim()
 			? options.testFixturePhrase.trim()
 			: null;
@@ -340,10 +382,11 @@ function createWakeWordController({
 		const current = worker && !worker.stopping ? worker : spawnWorker();
 		const reply = await callWorker(current, {
 			type: "init",
-			modelDir: requestedModelDir,
+			modelDir: pinnedModelDir,
 			wakePhrase,
 			threshold,
 			score,
+			extraModulePaths: resolvedModulePaths,
 			...(testFixturePhrase ? { testFixturePhrase } : {}),
 		});
 
@@ -352,15 +395,22 @@ function createWakeWordController({
 		if (reply.ok) {
 			running = true;
 			lastError = null;
-			restartCount = 0;
+			// Only reset restartCount after sustained healthy uptime (not immediately on init).
+			scheduleHealthyReset();
 		} else {
 			running = false;
+			clearHealthyTimer();
 			lastError = typeof reply.error === "string" ? reply.error : "Wake-word engine failed to initialize.";
 		}
 		return status();
 	}
 
+	async function start(options = {}) {
+		return startInternal(options, { isRestart: false });
+	}
+
 	async function stop() {
+		clearHealthyTimer();
 		running = false;
 		workerMode = "idle";
 		const current = worker;
@@ -384,8 +434,21 @@ function createWakeWordController({
 		return status();
 	}
 
+	function killImmediate() {
+		clearHealthyTimer();
+		running = false;
+		workerMode = "idle";
+		unregisterPttShortcut();
+		const current = worker;
+		worker = null;
+		if (current) {
+			terminate(current, "Wake-word worker killed immediately");
+		}
+	}
+
 	async function feedPcm(pcm) {
-		if (!running || !worker || worker.stopping) {
+		const current = worker;
+		if (!running || !current || current.stopping) {
 			return { ok: false, running: false };
 		}
 		let byteLength = 0;
@@ -402,13 +465,22 @@ function createWakeWordController({
 		if (byteLength > MAX_PCM_CHUNK_BYTES) {
 			throw new Error("PCM chunk exceeds maximum allowed size.");
 		}
+		// Bound in-flight PCM decode concurrency to 1 so slow native decode cannot build an unbounded IPC queue.
+		if (current.audioInFlight) {
+			return { ok: true, running: true, dropped: true };
+		}
 		const payload = pcm instanceof ArrayBuffer
 			? new Uint8Array(pcm)
 			: Array.isArray(pcm)
 				? Uint8Array.from(pcm)
 				: pcm;
-		await callWorker(worker, { type: "audio", pcm: payload });
-		return { ok: true, running: true };
+		current.audioInFlight = true;
+		try {
+			await callWorker(current, { type: "audio", pcm: payload });
+			return { ok: true, running: true, dropped: false };
+		} finally {
+			current.audioInFlight = false;
+		}
 	}
 
 	async function setPhrase(nextPhrase) {
@@ -424,7 +496,7 @@ function createWakeWordController({
 
 	async function probeWorker() {
 		const current = worker && !worker.stopping ? worker : spawnWorker();
-		return callWorker(current, { type: "probe" });
+		return callWorker(current, { type: "probe", extraModulePaths: resolvedModulePaths });
 	}
 
 	function registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin, trustedSender = defaultTrustedSender }) {
@@ -439,9 +511,15 @@ function createWakeWordController({
 			requireTrusted(event);
 			return status();
 		});
-		ipcMain.handle(IPC_CHANNELS.start, (event, options) => {
+		ipcMain.handle(IPC_CHANNELS.start, (event, rawOptions) => {
 			requireTrusted(event);
-			return start(options && typeof options === "object" ? options : {});
+			const opts = rawOptions && typeof rawOptions === "object" ? rawOptions : {};
+			// Explicitly allowlist renderer-controllable fields; never accept modelDir or testFixturePhrase over IPC.
+			return start({
+				...(opts.wakePhrase !== undefined ? { wakePhrase: opts.wakePhrase } : {}),
+				...(opts.threshold !== undefined ? { threshold: opts.threshold } : {}),
+				...(opts.score !== undefined ? { score: opts.score } : {}),
+			});
 		});
 		ipcMain.handle(IPC_CHANNELS.stop, (event) => {
 			requireTrusted(event);
@@ -484,6 +562,7 @@ function createWakeWordController({
 		status,
 		start,
 		stop,
+		killImmediate,
 		feedPcm,
 		setPhrase,
 		setPttShortcut,
@@ -503,6 +582,5 @@ module.exports = {
 	wakeWordEnv,
 	kwsModelDir,
 	isKwsModelInstalled,
-	verifyFileSha256,
 	createWakeWordController,
 };

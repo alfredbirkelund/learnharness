@@ -1,9 +1,47 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Maximize2Icon, MicIcon, MicOffIcon, MonitorIcon, SparklesIcon, XIcon } from "lucide-react";
 import { defaultMiniHudState, type MiniHudAction, type MiniHudState } from "@/src/core";
 import { useServerEvent } from "@/components/server-events";
+
+export interface MiniHudJobSummary {
+	id?: string;
+	kind?: string;
+	status?: string;
+	input?: { title?: string };
+	updatedAt?: string;
+}
+
+/** Parse either `{ jobs, turnInFlight }` (canonical `/api/jobs` shape) or a bare array. */
+export function parseJobsPayload(data: unknown): MiniHudJobSummary[] | null {
+	if (Array.isArray(data)) return data as MiniHudJobSummary[];
+	if (data && typeof data === "object" && Array.isArray((data as { jobs?: unknown }).jobs)) {
+		return (data as { jobs: MiniHudJobSummary[] }).jobs;
+	}
+	return null;
+}
+
+/** Find the first demo/visual job that transitioned to `done` since `seenDoneIds` was last synced. */
+export function findNewlyFinishedVisualJob(
+	jobs: readonly MiniHudJobSummary[],
+	seenDoneIds: Set<string>,
+): { jobId: string; kind: "demo" | "visual"; title: string } | null {
+	for (const job of jobs) {
+		if ((job.kind !== "demo" && job.kind !== "visual") || job.status !== "done" || !job.id) continue;
+		if (seenDoneIds.has(job.id)) continue;
+		seenDoneIds.add(job.id);
+		const title =
+			job.input?.title?.trim() ||
+			(job.kind === "demo" ? "Interactive demo ready" : "Verified visual ready");
+		return {
+			jobId: job.id,
+			kind: job.kind === "visual" ? "visual" : "demo",
+			title,
+		};
+	}
+	return null;
+}
 
 const MODE_LABELS: Record<MiniHudState["mode"], string> = {
 	"wake-word": "Wake-Word",
@@ -57,6 +95,7 @@ function phasePresentation(state: MiniHudState): { label: string; dotClass: stri
 export function MiniHudView() {
 	const [hud, setHud] = useState<MiniHudState>(() => defaultMiniHudState());
 	const [pttHeld, setPttHeld] = useState(false);
+	const seenDoneJobIdsRef = useRef<Set<string>>(new Set());
 
 	useEffect(() => {
 		const bridge = window.lh?.miniHud;
@@ -74,6 +113,31 @@ export function MiniHudView() {
 		};
 	}, []);
 
+	// Seed already-completed demo/visual job IDs when switching chats so historical
+	// jobs never trigger a stale toast when unrelated jobs later change.
+	useEffect(() => {
+		const targetChatId = hud.chatId;
+		seenDoneJobIdsRef.current = new Set();
+		if (!targetChatId) return;
+		let cancelled = false;
+		void fetch(`/api/jobs?chatId=${encodeURIComponent(targetChatId)}`)
+			.then((res) => (res.ok ? res.json() : null))
+			.then((data: unknown) => {
+				if (cancelled) return;
+				const list = parseJobsPayload(data);
+				if (!list) return;
+				for (const job of list) {
+					if ((job.kind === "demo" || job.kind === "visual") && job.status === "done" && job.id) {
+						seenDoneJobIdsRef.current.add(job.id);
+					}
+				}
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [hud.chatId]);
+
 	// Subscribe to live server SSE updates for demo-ready badges and turn updates.
 	useServerEvent("plugin-message", (payload) => {
 		if (payload.pluginId !== "learnharness-live-voice") return;
@@ -88,6 +152,7 @@ export function MiniHudView() {
 		if (!data) return;
 		if (hud.chatId && data.chatId && data.chatId !== hud.chatId) return;
 		if (payload.topic === "demo-ready" && data.jobId && data.title) {
+			seenDoneJobIdsRef.current.add(data.jobId);
 			setHud((prev) => ({
 				...prev,
 				demoReady: {
@@ -107,23 +172,20 @@ export function MiniHudView() {
 		if (!targetChatId || (hud.chatId && targetChatId !== hud.chatId)) return;
 		void fetch(`/api/jobs?chatId=${encodeURIComponent(targetChatId)}`)
 			.then((res) => (res.ok ? res.json() : null))
-			.then((jobs: Array<{ id?: string; kind?: string; status?: string; input?: { title?: string }; updatedAt?: string }> | null) => {
-				if (!Array.isArray(jobs)) return;
-				const finished = jobs.find((j) => (j.kind === "demo" || j.kind === "visual") && j.status === "done" && j.id);
-				if (!finished || !finished.id) return;
-				const title = finished.input?.title?.trim() || (finished.kind === "demo" ? "Interactive demo ready" : "Verified visual ready");
-				setHud((prev) => {
-					if (prev.demoReady?.jobId === finished.id) return prev;
-					return {
-						...prev,
-						demoReady: {
-							jobId: finished.id!,
-							kind: finished.kind === "visual" ? "visual" : "demo",
-							title,
-							at: Date.now(),
-						},
-					};
-				});
+			.then((data: unknown) => {
+				const list = parseJobsPayload(data);
+				if (!list) return;
+				const newlyFinished = findNewlyFinishedVisualJob(list, seenDoneJobIdsRef.current);
+				if (!newlyFinished) return;
+				setHud((prev) => ({
+					...prev,
+					demoReady: {
+						jobId: newlyFinished.jobId,
+						kind: newlyFinished.kind,
+						title: newlyFinished.title,
+						at: Date.now(),
+					},
+				}));
 			})
 			.catch(() => {});
 	});
@@ -183,7 +245,7 @@ export function MiniHudView() {
 						title={hud.screenActive ? `Passive screen share: ${hud.screenSourceLabel ?? "Active"}` : "Screen share off"}
 						className={`inline-flex max-w-[112px] items-center gap-1 truncate rounded-full border px-1.5 py-0.5 font-mono text-[10px] ${
 							hud.screenActive
-								? "border-sky-500/40 bg-sky-500/15 text-sky-400"
+								? "border-primary/40 bg-primary/15 text-primary"
 								: "border-border bg-muted/40 text-muted-foreground"
 						}`}
 					>

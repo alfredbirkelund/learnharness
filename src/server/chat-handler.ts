@@ -251,6 +251,14 @@ function retentionForSlot(slot: ModelSlotName) {
 }
 
 setJobRespawn((jobId) => void jobRunner.runJob(jobId));
+
+/** Launch a newly created built-in sub-agent job through the shared runner. */
+export function startBackgroundJob(
+	jobId: string,
+	input?: Parameters<typeof jobRunner.runJob>[1],
+): Promise<void> {
+	return jobRunner.runJob(jobId, input);
+}
 // The learner-filesystem policy (file-access wave): every tool registry is
 // built in this composition root, so the seam is installed here — the
 // tools read it fresh per call (allowed folders + the app's private paths).

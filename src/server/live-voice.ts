@@ -12,7 +12,7 @@
 
 import * as fs from "node:fs";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { emit } from "../core/events.ts";
+import { emit, subscribe } from "../core/events.ts";
 import {
 	buildLiveVoiceSystemInstruction,
 	buildSafeLiveStateDigest,
@@ -21,18 +21,26 @@ import {
 	type SafeLiveStateDigest,
 } from "../core/live-voice.ts";
 import type { ChatInput } from "../core/input-events.ts";
-import { failedOutputCallIds, newMessageId, userFacingTextOf } from "../core/native-messages.ts";
+import {
+	failedOutputCallIds,
+	hasUnresolvedQuestion,
+	newMessageId,
+	userFacingTextOf,
+	type LhMessage,
+} from "../core/native-messages.ts";
 import type { ChatStore, JobStore } from "../core/ports.ts";
 import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
-import { handleChatInput } from "./chat-handler.ts";
+import { handleChatInput, startBackgroundJob } from "./chat-handler.ts";
 import { keyValue } from "./keys.ts";
 import { stores } from "./stores.ts";
 import { isTurnRunning } from "./turn-liveness.ts";
+import { runningTurn, turnFailure } from "./turn-runs.ts";
 
 const DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
-const DEFAULT_OPENAI_REALTIME_MODEL = "gpt-4o-realtime-preview";
+const DEFAULT_OPENAI_REALTIME_MODEL = "gpt-realtime";
 const DEFAULT_OPENAI_VOICE = "verse";
 const MAX_FRAME_BASE64_BYTES = 2 * 1024 * 1024; // 2 MiB safety cap
+const DEFAULT_TURN_SETTLE_TIMEOUT_MS = 90_000;
 
 function scrubSecret(text: string, secret: string): string {
 	if (!secret) return text;
@@ -201,10 +209,16 @@ export interface LiveVoiceBridgeDeps {
 	chatStore?: Pick<ChatStore, "getChat" | "saveMessages">;
 	jobStore?: Pick<JobStore, "createJob">;
 	isTurnRunning?: (chatId: string) => boolean;
+	getRunningTurn?: (chatId: string) => unknown;
+	getTurnFailure?: (chatId: string) => string | undefined;
 	runTurn?: (chatId: string, input: ChatInput) => Promise<Response>;
+	runJob?: (jobId: string, input?: unknown) => Promise<void> | void;
 	resolvePath?: (rawPath: string) => string;
 	fileExists?: (absolutePath: string) => boolean;
 	emitEvent?: typeof emit;
+	subscribeEvents?: typeof subscribe;
+	turnSettleTimeoutMs?: number;
+	signal?: AbortSignal;
 }
 
 export interface LiveVoiceBridgeResult {
@@ -247,16 +261,94 @@ function parseOptionalScreenFrame(raw: unknown): ImageContent[] | undefined {
 	return [{ type: "image", data: cleaned, mimeType }];
 }
 
-function latestAssistantCue(messages: readonly Parameters<typeof failedOutputCallIds>[0][number][]): string {
+type NewAssistantCueResult =
+	| { ok: true; spokenCue: string }
+	| { ok: false; status: number; reason?: string; error: string; spokenCue: string };
+
+function extractNewAssistantCue(
+	messages: readonly LhMessage[],
+	preMessageIds: ReadonlySet<string>,
+	failureNotice?: string,
+): NewAssistantCueResult {
 	const failed = failedOutputCallIds(messages);
+	let sawNewAssistant = false;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i]!;
+		if (preMessageIds.has(msg.id)) continue;
 		if (msg.role !== "assistant") continue;
-		if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+		sawNewAssistant = true;
+		if (msg.stopReason === "error") {
+			return {
+				ok: false,
+				status: 502,
+				reason: "turn-error",
+				error: msg.errorMessage || failureNotice || "Reasoning tutor turn failed.",
+				spokenCue: "The reasoning tutor hit an error — check the main window.",
+			};
+		}
+		if (msg.stopReason === "aborted") {
+			return {
+				ok: false,
+				status: 499,
+				reason: "aborted",
+				error: "Reasoning tutor turn was aborted.",
+				spokenCue: "That reasoning turn was stopped in the main window.",
+			};
+		}
 		const text = userFacingTextOf(msg.content, failed).join(" ").trim();
-		if (text) return distillSpokenCue(text);
+		if (text) return { ok: true, spokenCue: distillSpokenCue(text) };
+		return {
+			ok: true,
+			spokenCue: "I've updated the lesson view — check the main window and let me know what you think.",
+		};
 	}
-	return "I've updated the lesson view — check the main window and let me know what you think.";
+	if (failureNotice) {
+		return {
+			ok: false,
+			status: 502,
+			reason: "turn-error",
+			error: failureNotice,
+			spokenCue: "The reasoning tutor hit an error — check the main window.",
+		};
+	}
+	if (!sawNewAssistant) {
+		return {
+			ok: false,
+			status: 502,
+			reason: "no-reply",
+			error: "Reasoning tutor settled without producing a new assistant reply.",
+			spokenCue: "The reasoning tutor didn't produce a new reply — check the main window.",
+		};
+	}
+	return {
+		ok: true,
+		spokenCue: "I've updated the lesson view — check the main window and let me know what you think.",
+	};
+}
+
+function waitForTurnSettlement(
+	settledPromise: Promise<void>,
+	isSettled: () => boolean,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<"settled" | "timeout" | "aborted"> {
+	if (isSettled()) return Promise.resolve("settled");
+	if (signal?.aborted) return Promise.resolve("aborted");
+	return new Promise<"settled" | "timeout" | "aborted">((resolve) => {
+		let done = false;
+		const finish = (outcome: "settled" | "timeout" | "aborted") => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			resolve(outcome);
+		};
+		const onAbort = () => finish("aborted");
+		const timer = setTimeout(() => finish("timeout"), Math.max(10, timeoutMs));
+		timer.unref?.();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		void settledPromise.then(() => finish("settled"));
+	});
 }
 
 /** Canonical server handler for POST /api/live-voice/bridge. */
@@ -280,12 +372,20 @@ export async function handleLiveVoiceBridge(
 	const chatStore = deps.chatStore ?? stores.chatStore;
 	const jobStore = deps.jobStore ?? stores.jobStore;
 	const turnBusy = deps.isTurnRunning ?? isTurnRunning;
+	const getRunningTurn = deps.getRunningTurn ?? runningTurn;
+	const getTurnFailure = deps.getTurnFailure ?? turnFailure;
 	const runTurn = deps.runTurn ?? ((id: string, input: ChatInput) => handleChatInput(id, input));
+	const runJob = deps.runJob ?? ((jobId: string, input?: unknown) => startBackgroundJob(jobId, input as never));
 	const resolvePath = deps.resolvePath ?? resolveSourcePath;
 	const fileExists = deps.fileExists ?? ((p: string) => {
 		try { return fs.statSync(p).isFile(); } catch { return false; }
 	});
 	const emitEvent = deps.emitEvent ?? emit;
+	const subscribeEvents = deps.subscribeEvents ?? subscribe;
+	const settleTimeoutMs =
+		typeof deps.turnSettleTimeoutMs === "number" && Number.isFinite(deps.turnSettleTimeoutMs) && deps.turnSettleTimeoutMs > 0
+			? deps.turnSettleTimeoutMs
+			: DEFAULT_TURN_SETTLE_TIMEOUT_MS;
 
 	const chat = chatStore.getChat(chatId);
 	if (!chat) {
@@ -337,6 +437,22 @@ export async function handleLiveVoiceBridge(
 			};
 		}
 
+		// Never send `{ type: "text" }` while a quiz/question is dangling: that would
+		// synthesize INTERRUPTED_TEXT and corrupt the active question in the main window.
+		if (hasUnresolvedQuestion(chat.messages)) {
+			const digest = buildSafeLiveStateDigest(chat, digestOptions);
+			return {
+				status: 409,
+				body: {
+					ok: false,
+					reason: "question-pending",
+					error: "A question is currently pending in this session. Answer or dismiss it in the main window before starting a new reasoning turn.",
+					spokenCue: "There's an active question waiting in the main window — talk through your thinking with me here, then submit your answer in the lesson dock.",
+					digest,
+				},
+			};
+		}
+
 		const input: ChatInput = {
 			type: "text",
 			text: utterance,
@@ -359,56 +475,121 @@ export async function handleLiveVoiceBridge(
 			};
 		}
 
-		const res = await runTurn(chatId, input);
-		if (res.status === 503) {
-			let reason = "Reasoning model is not configured.";
-			try {
-				const errJson = (await res.json()) as { error?: string };
-				if (typeof errJson?.error === "string" && errJson.error.trim()) reason = errJson.error;
-			} catch {
-				/* keep default */
+		const preMessageIds = new Set(chat.messages.map((m) => m.id));
+		let settled = false;
+		let resolveSettled: (() => void) | null = null;
+		const settledPromise = new Promise<void>((resolve) => {
+			resolveSettled = resolve;
+		});
+		const unsubscribe = subscribeEvents((event) => {
+			if (event.type === "turn-settled" && event.chatId === chatId) {
+				settled = true;
+				resolveSettled?.();
 			}
-			const digest = buildSafeLiveStateDigest(chat, digestOptions);
+		});
+
+		try {
+			const res = await runTurn(chatId, input);
+			if (res.status === 503) {
+				let reason = "Reasoning model is not configured.";
+				try {
+					const errJson = (await res.json()) as { error?: string };
+					if (typeof errJson?.error === "string" && errJson.error.trim()) reason = errJson.error;
+				} catch {
+					/* keep default */
+				}
+				const digest = buildSafeLiveStateDigest(chat, digestOptions);
+				return {
+					status: 200,
+					body: {
+						ok: true,
+						action,
+						mode: "handoff",
+						chatId,
+						input,
+						reason,
+						digest,
+						spokenCue: "No reasoning model is active right now, so I'll guide you directly from the session context.",
+					},
+				};
+			}
+			if (!res.ok) {
+				let message = `Reasoning tutor returned HTTP ${res.status}`;
+				try {
+					const errJson = (await res.json()) as { error?: string };
+					if (typeof errJson?.error === "string" && errJson.error.trim()) message = errJson.error;
+				} catch {
+					/* keep default */
+				}
+				return { status: res.status, body: { ok: false, error: message } };
+			}
+
+			await res.arrayBuffer().catch(() => undefined);
+
+			// handleChatInput returns immediately once the background turn starts.
+			// Wait for live turn settlement before reading the newly persisted assistant reply
+			// (synchronous test runTurn stubs that leave turnBusy false proceed immediately).
+			if (!settled && (turnBusy(chatId) || getRunningTurn(chatId) !== undefined)) {
+				const outcome = await waitForTurnSettlement(
+					settledPromise,
+					() => settled || (!turnBusy(chatId) && getRunningTurn(chatId) === undefined),
+					settleTimeoutMs,
+					deps.signal,
+				);
+				if (outcome === "aborted") {
+					return {
+						status: 499,
+						body: {
+							ok: false,
+							reason: "aborted",
+							error: "Request aborted while waiting for reasoning tutor.",
+							spokenCue: "Stopped waiting for the main tutor.",
+						},
+					};
+				}
+				if (outcome === "timeout" && !settled && (turnBusy(chatId) || getRunningTurn(chatId) !== undefined)) {
+					return {
+						status: 504,
+						body: {
+							ok: false,
+							reason: "turn-timeout",
+							error: "Reasoning tutor turn did not settle within timeout.",
+							spokenCue: "The main tutor is still thinking — check the main window in a moment.",
+						},
+					};
+				}
+			}
+
+			const updated = chatStore.getChat(chatId) ?? chat;
+			const reply = extractNewAssistantCue(updated.messages, preMessageIds, getTurnFailure(chatId));
+			const digest = buildSafeLiveStateDigest(updated, digestOptions);
+			if (!reply.ok) {
+				return {
+					status: reply.status,
+					body: {
+						ok: false,
+						action,
+						reason: reply.reason,
+						error: reply.error,
+						spokenCue: reply.spokenCue,
+						digest,
+					},
+				};
+			}
 			return {
 				status: 200,
 				body: {
 					ok: true,
 					action,
-					mode: "handoff",
+					mode: "dispatched",
 					chatId,
-					input,
-					reason,
+					spokenCue: reply.spokenCue,
 					digest,
-					spokenCue: "No reasoning model is active right now, so I'll guide you directly from the session context.",
 				},
 			};
+		} finally {
+			unsubscribe();
 		}
-		if (!res.ok) {
-			let message = `Reasoning tutor returned HTTP ${res.status}`;
-			try {
-				const errJson = (await res.json()) as { error?: string };
-				if (typeof errJson?.error === "string" && errJson.error.trim()) message = errJson.error;
-			} catch {
-				/* keep default */
-			}
-			return { status: res.status, body: { ok: false, error: message } };
-		}
-
-		await res.arrayBuffer().catch(() => undefined);
-		const updated = chatStore.getChat(chatId) ?? chat;
-		const spokenCue = latestAssistantCue(updated.messages);
-		const digest = buildSafeLiveStateDigest(updated, digestOptions);
-		return {
-			status: 200,
-			body: {
-				ok: true,
-				action,
-				mode: "dispatched",
-				chatId,
-				spokenCue,
-				digest,
-			},
-		};
 	}
 
 	if (action === "request_visual") {
@@ -435,6 +616,7 @@ export async function handleLiveVoiceBridge(
 			input,
 			activity: kind === "demo" ? `building demo: ${title}` : "building visual figure",
 		});
+		void Promise.resolve(runJob(job.id, input)).catch(() => undefined);
 		emitEvent("plugin-message", {
 			pluginId: "learnharness-live-voice",
 			topic: "visual-requested",
@@ -486,13 +668,15 @@ export async function handleLiveVoiceBridge(
 			};
 		}
 		const toolCallId = `lv_pdf_${newMessageId()}`;
+		const input = { path: resolvedPath, question: query };
 		const job = jobStore.createJob({
 			kind: "pdf",
 			chatId,
 			toolCallId,
-			input: { path: resolvedPath, question: query },
+			input,
 			activity: `reading source: ${rawPath.slice(0, 60)}`,
 		});
+		void Promise.resolve(runJob(job.id, input)).catch(() => undefined);
 		return {
 			status: 200,
 			body: {
@@ -512,6 +696,26 @@ export async function handleLiveVoiceBridge(
 		const tutorTranscript = typeof body.tutorTranscript === "string" ? body.tutorTranscript.trim() : "";
 		if (!userTranscript && !tutorTranscript) {
 			return { status: 400, body: { ok: false, error: "log_voice_exchange requires userTranscript or tutorTranscript." } };
+		}
+		if (turnBusy(chatId)) {
+			return {
+				status: 409,
+				body: {
+					ok: false,
+					error: "turn-in-flight",
+					message: "Cannot log voice exchange while a turn is running.",
+				},
+			};
+		}
+		if (hasUnresolvedQuestion(chat.messages)) {
+			return {
+				status: 409,
+				body: {
+					ok: false,
+					error: "question-pending",
+					message: "Cannot log voice exchange while a question is pending.",
+				},
+			};
 		}
 		const provider: LiveVoiceProvider | undefined =
 			body.provider === "openai" ? "openai" : body.provider === "gemini" ? "gemini" : undefined;

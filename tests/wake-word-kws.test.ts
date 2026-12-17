@@ -1,19 +1,24 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import fs, { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 const {
 	IPC_CHANNELS: WAKE_IPC,
+	kwsModelDir,
 	wakeWordEnv,
 	createWakeWordController,
 } = require("../electron/wake-word.cjs");
 const {
 	SAMPLE_RATE,
 	phraseAcousticFrequencies,
+	tokenizeWakePhrase: workerTokenizeWakePhrase,
+	resolveSherpaModule,
 } = require("../electron/wake-word-worker.cjs");
 const {
 	MINI_HUD_TITLE,
@@ -250,6 +255,158 @@ describe("offline wake-word child process (sherpa-onnx isolation + WAV smoke)", 
 			trustedAppWindows.add(win);
 		}
 	});
+
+	it("ignores renderer-supplied options.modelDir on IPC, caps crash restarts, kills timed-out worker, and drops overlapping feedPcm", async () => {
+		const origin = "http://127.0.0.1:41234";
+		const win = {};
+		const mainFrame = { url: `${origin}/chat/1` };
+		const trustedEvent = { sender: { mainFrame }, senderFrame: mainFrame };
+		const trustedAppWindows = new Set([win]);
+		const BrowserWindow = { fromWebContents: (sender: unknown) => (sender === trustedEvent.sender ? win : null) };
+
+		// 1. Verify IPC lh:wake-word:start ignores renderer-supplied modelDir & testFixturePhrase
+		const sentInits: Array<Record<string, unknown>> = [];
+		let spawnCount = 0;
+		const spawnedProcs: FakeProc[] = [];
+
+		class FakeProc extends EventEmitter {
+			kills: string[] = [];
+			holdAudio = false;
+			hangNext = false;
+			sent: Array<Record<string, unknown>> = [];
+			send(msg: Record<string, unknown>, cb?: (err: Error | null) => void) {
+				this.sent.push(msg);
+				cb?.(null);
+				if (this.hangNext) return;
+				if (msg.type === "init") {
+					sentInits.push(msg);
+					queueMicrotask(() => {
+						this.emit("message", { id: msg.id, ok: true, sherpaAvailable: true, mode: "sherpa-kws" });
+					});
+				} else if (msg.type === "audio" && !this.holdAudio) {
+					queueMicrotask(() => {
+						this.emit("message", { id: msg.id, ok: true });
+					});
+				} else if (msg.type === "stop") {
+					queueMicrotask(() => {
+						this.emit("message", { id: msg.id, ok: true });
+						this.emit("close");
+					});
+				}
+			}
+			kill(sig: string) {
+				this.kills.push(sig);
+				queueMicrotask(() => this.emit("close"));
+			}
+		}
+
+		const dataDir = "/trusted/lh-data";
+		const controller = createWakeWordController({
+			dataDir,
+			resourcesPath: "/packaged/Resources",
+			allowTestMode: true,
+			maxRestarts: 2,
+			healthyUptimeMs: 60_000,
+			requestTimeoutMs: 40,
+			forkImpl: () => {
+				spawnCount++;
+				const proc = new FakeProc();
+				spawnedProcs.push(proc);
+				return proc;
+			},
+		});
+
+		const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+		controller.registerIPC({
+			ipcMain: { handle: (ch: string, fn: (event: unknown, ...args: unknown[]) => unknown) => handlers.set(ch, fn) },
+			BrowserWindow,
+			trustedAppWindows,
+			origin,
+		});
+
+		await handlers.get(WAKE_IPC.start)!(trustedEvent, {
+			wakePhrase: "Hey Atlas",
+			modelDir: "/evil/attacker/modelDir",
+			testFixturePhrase: "Injected",
+		});
+		assert.equal(sentInits.length, 1);
+		assert.equal(sentInits[0]?.modelDir, kwsModelDir(dataDir), "renderer modelDir must be ignored");
+		assert.equal("testFixturePhrase" in (sentInits[0] ?? {}), false, "renderer testFixturePhrase must be ignored");
+		assert.deepEqual(sentInits[0]?.extraModulePaths, [
+			path.join("/packaged/Resources", "server", "standalone", "node_modules"),
+			path.join("/packaged/Resources", "server", "standalone"),
+		]);
+
+		// 2. Bounded feedPcm concurrency: overlapping chunk drops cleanly instead of queuing unboundedly
+		const activeProc = spawnedProcs[0]!;
+		activeProc.holdAudio = true;
+		const p1 = controller.feedPcm(new Uint8Array([1, 2, 3, 4]));
+		const p2 = await controller.feedPcm(new Uint8Array([5, 6, 7, 8]));
+		assert.deepEqual(p2, { ok: true, running: true, dropped: true });
+		// Complete first audio chunk
+		const firstAudioMsg = activeProc.sent.find((m) => m.type === "audio")!;
+		activeProc.emit("message", { id: firstAudioMsg.id, ok: true });
+		assert.deepEqual(await p1, { ok: true, running: true, dropped: false });
+		activeProc.holdAudio = false;
+
+		// 3. Crash-restart cap: rapid crashes MUST NOT loop infinitely (restartCount must NOT reset on init!)
+		spawnedProcs[0]!.emit("close"); // crash #1 -> restart #1
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(spawnCount, 2);
+		spawnedProcs[1]!.emit("close"); // crash #2 -> restart #2
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(spawnCount, 3);
+		spawnedProcs[2]!.emit("close"); // crash #3 -> exceeds maxRestarts (2), stops!
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(spawnCount, 3, "crash loop must stop after maxRestarts");
+		assert.equal(controller.status().running, false);
+		assert.match(String(controller.status().error), /repeated crashes/i);
+
+		// 4. callWorker timeout immediately SIGKILLs wedged worker
+		await controller.start({ wakePhrase: "Socrates" });
+		const wedged = spawnedProcs.at(-1)!;
+		wedged.hangNext = true;
+		await assert.rejects(() => controller.setPhrase("Atlas"), /timed out/i);
+		assert.ok(wedged.kills.includes("SIGKILL"), "timed-out worker must be killed with SIGKILL");
+
+		// 5. killImmediate synchronously sends SIGKILL
+		await controller.start({ wakePhrase: "Socrates" });
+		const liveProc = spawnedProcs.at(-1)!;
+		controller.killImmediate();
+		assert.ok(liveProc.kills.includes("SIGKILL"), "killImmediate must send SIGKILL synchronously");
+		assert.equal(controller.status().running, false);
+	});
+
+	it("formats multi-word keywords.txt with underscore, rejects zero tokens, and resolves packaged resourcesPath sherpa-onnx-node", () => {
+		const sampleTokens = ["▁HEY 1", "▁AT 2", "LAS 3"].join("\n");
+		const res = workerTokenizeWakePhrase("Hey Atlas", sampleTokens);
+		assert.equal(res.keywordsLine, "▁HEY ▁AT LAS @Hey_Atlas");
+		assert.throws(() => workerTokenizeWakePhrase("ZZZ", sampleTokens), /zero BPE tokens/i);
+
+		// Simulate packaged extraResources: <tmp>/server/standalone/node_modules/sherpa-onnx-node
+		const tmpResources = fs.mkdtempSync(path.join(os.tmpdir(), "lh-kws-packaged-"));
+		try {
+			const pkgDir = path.join(tmpResources, "server", "standalone", "node_modules", "sherpa-onnx-node");
+			fs.mkdirSync(pkgDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(pkgDir, "package.json"),
+				JSON.stringify({ name: "sherpa-onnx-node", main: "index.cjs" }),
+			);
+			fs.writeFileSync(
+				path.join(pkgDir, "index.cjs"),
+				'module.exports = { KeywordSpotter: function MockSpotter() {}, version: "packaged-test" };\n',
+			);
+			const resolved = resolveSherpaModule(
+				[path.join(tmpResources, "server", "standalone", "node_modules")],
+				{ skipDefaultRequire: true },
+			);
+			assert.equal(resolved.error, null);
+			assert.equal(typeof resolved.mod?.KeywordSpotter, "function");
+			assert.equal(resolved.mod?.version, "packaged-test");
+		} finally {
+			fs.rmSync(tmpResources, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("Floating Mini-HUD window options and origin-guarded IPC", () => {
@@ -386,6 +543,13 @@ describe("Floating Mini-HUD window options and origin-guarded IPC", () => {
 		assert.equal(mainFocused, 1);
 		assert.equal(sentMain.length, 1);
 		assert.deepEqual(sentMain[0], [HUD_IPC.actionPush, { type: "expand-main" }]);
+
+		// Fail CLOSED on non-string mainFrame.url: main window without a valid string URL MUST NOT receive actions!
+		const originalUrl = mainWin.webContents.mainFrame.url;
+		(mainWin.webContents.mainFrame as { url: unknown }).url = undefined;
+		handlers.get(HUD_IPC.action)!(trustedHudEvent, { type: "mute", muted: true });
+		assert.equal(sentMain.length, 1, "action must NOT forward when mainFrame.url is non-string");
+		mainWin.webContents.mainFrame.url = originalUrl;
 
 		// Untrusted origin rejected on every Mini-HUD channel
 		const badFrame = { url: "https://untrusted.example/mini-hud" };

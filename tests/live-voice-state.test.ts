@@ -9,14 +9,20 @@ import {
 	buildLiveVoiceSystemInstruction,
 	buildSafeLiveStateDigest,
 	danglingQuestionOf,
+	endsInFailedTurn,
+	failedResponseAtEnd,
 	newLiveVoiceExchangeMarker,
+	retryDrops,
 	stripHiddenGradingFields,
 	toLlmMessages,
 	tokenizeWakePhrase,
 	type ChatRecord,
 	type LhMessage,
 } from "../src/core/index.ts";
+import { emit, subscribe } from "../src/core/events.ts";
 import { handleLiveVoiceBridge, mintLiveVoiceToken } from "../src/server/live-voice.ts";
+import * as tokenRoute from "../app/api/live-voice/token/route.ts";
+import { findNewlyFinishedVisualJob, parseJobsPayload } from "../components/mini-hud.tsx";
 
 describe("PcmRingBuffer (exact 2s pre-roll wraparound)", () => {
 	it("handles empty, partial, exact capacity (32,000), 2.5x overflow wraparound, and repeated flushes", () => {
@@ -133,9 +139,17 @@ describe("LiveVoiceStateMachine", () => {
 		assert.equal(standBy.state.streamingAudio, false);
 		assert.deepEqual(standBy.intents, [{ type: "sendActivityEnd", reason: "voice-command" }]);
 
-		// "sleep" command also sleeps
+		// Conversational mention of "sleep" or bare "sleep" must NOT trigger standby!
 		sm.onWakeWordDetected("Socrates");
-		const sleepCmd = sm.onTranscriptText("sleep");
+		const pythonSleep = sm.onTranscriptText("how does Python sleep work?");
+		assert.equal(pythonSleep.state.phase, "awake");
+		assert.deepEqual(pythonSleep.intents, []);
+		const bareSleep = sm.onTranscriptText("sleep");
+		assert.equal(bareSleep.state.phase, "awake");
+		assert.deepEqual(bareSleep.intents, []);
+
+		// Explicit "go to sleep" / "sleep now" command DOES sleep
+		const sleepCmd = sm.onTranscriptText("go to sleep");
 		assert.equal(sleepCmd.state.phase, "standby");
 		assert.deepEqual(sleepCmd.intents, [{ type: "sendActivityEnd", reason: "voice-command" }]);
 
@@ -441,13 +455,23 @@ describe("Anti-leak buildSafeLiveStateDigest & buildLiveVoiceSystemInstruction",
 
 		const stripped = stripHiddenGradingFields({
 			visible: "keep",
+			grading: "drop-grading",
+			verdict: "drop-verdict",
 			deep: {
 				correctAnswer: "drop",
 				correctAnswers: ["drop"],
-				nested: [{ rubric: "drop", ok: true, hiddenTests: ["drop"] }],
+				nested: [{ rubric: "drop", ok: true, hiddenTests: ["drop"], grading: { score: 1 }, verdict: "pass" }],
 			},
 		});
 		assert.deepEqual(stripped, { visible: "keep", deep: { nested: [{ ok: true }] } });
+
+		// Fail CLOSED past depth > 16: deeply nested hidden fields MUST be omitted, never returned raw!
+		let deeplyNested: Record<string, unknown> = { correctAnswer: "DEEP_SECRET_CANARY", visible: "deep" };
+		for (let i = 0; i < 20; i++) {
+			deeplyNested = { wrap: deeplyNested };
+		}
+		const strippedDeep = stripHiddenGradingFields(deeplyNested);
+		assert.equal(JSON.stringify(strippedDeep).includes("DEEP_SECRET_CANARY"), false);
 	});
 });
 
@@ -481,11 +505,11 @@ describe("tokenizeWakePhrase (sherpa-onnx BPE)", () => {
 
 		const atlas = tokenizeWakePhrase("Hey Atlas", sampleTokensTxt);
 		assert.deepEqual(atlas.tokens, ["▁HEY", "▁AT", "LAS"]);
-		assert.equal(atlas.keywordsLine, "▁HEY ▁AT LAS @Hey Atlas");
+		assert.equal(atlas.keywordsLine, "▁HEY ▁AT LAS @Hey_Atlas");
 		assert.deepEqual(atlas.unknownChars, []);
 	});
 
-	it("handles unknown characters cleanly without throwing", () => {
+	it("handles unknown characters cleanly and rejects phrases with zero BPE tokens", () => {
 		const res = tokenizeWakePhrase("Tutor!", sampleTokensTxt);
 		assert.deepEqual(res.tokens, ["▁TU", "TOR"]);
 		assert.deepEqual(res.unknownChars, []);
@@ -494,6 +518,7 @@ describe("tokenizeWakePhrase (sherpa-onnx BPE)", () => {
 		assert.ok(partial.tokens.length > 0);
 		assert.ok(partial.unknownChars.includes("Z"));
 		assert.throws(() => tokenizeWakePhrase("   ", sampleTokensTxt), /non-empty/);
+		assert.throws(() => tokenizeWakePhrase("ZZZ", sampleTokensTxt), /zero BPE tokens/);
 	});
 });
 
@@ -557,13 +582,24 @@ describe("Live Voice server token minting & canonical bridge", () => {
 		}
 	});
 
-	it("bridges digest, ask_reasoning_tutor, request_visual, read_source_page, and log_voice_exchange while preserving dangling questions", async () => {
+	it("bridges digest, guards pending questions & running turns, invokes runJob, awaits async turn settlement, and preserves failed-turn retry", async () => {
 		const chat: ChatRecord = {
 			id: "chat_bridge_1",
 			title: "Risk Management",
 			createdAt: "2026-12-17T00:00:00Z",
 			updatedAt: "2026-12-17T00:00:00Z",
 			messages: [
+				{
+					id: "a_stale",
+					role: "assistant",
+					api: "faux",
+					provider: "test",
+					model: "test",
+					stopReason: "stop",
+					timestamp: 500,
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					content: [{ type: "text", text: "STALE_PREVIOUS_REPLY_MUST_NEVER_BE_RETURNED" }],
+				},
 				{
 					id: "a1",
 					role: "assistant",
@@ -595,8 +631,12 @@ describe("Live Voice server token minting & canonical bridge", () => {
 			],
 		};
 
-		const createdJobs: Array<{ kind: string; chatId: string; input: unknown }> = [];
+		const createdJobs: Array<{ id: string; kind: string; chatId: string; input: unknown }> = [];
+		const startedJobs: Array<{ jobId: string; input: unknown }> = [];
 		const emittedEvents: Array<{ type: string; payload: unknown }> = [];
+		let turnInFlight = false;
+		let runTurnCalls = 0;
+
 		const deps = {
 			chatStore: {
 				getChat: (id: string) => (id === chat.id ? chat : null),
@@ -604,9 +644,10 @@ describe("Live Voice server token minting & canonical bridge", () => {
 			},
 			jobStore: {
 				createJob: (init: { kind: string; chatId: string; toolCallId: string; input?: unknown; activity?: string }) => {
-					createdJobs.push({ kind: init.kind, chatId: init.chatId, input: init.input });
+					const id = `job_test_${createdJobs.length + 1}`;
+					createdJobs.push({ id, kind: init.kind, chatId: init.chatId, input: init.input });
 					return {
-						id: `job_test_${createdJobs.length}`,
+						id,
 						kind: init.kind as "demo" | "visual" | "pdf",
 						chatId: init.chatId,
 						toolCallId: init.toolCallId,
@@ -618,24 +659,36 @@ describe("Live Voice server token minting & canonical bridge", () => {
 					};
 				},
 			},
-			isTurnRunning: () => false,
+			isTurnRunning: () => turnInFlight,
+			getRunningTurn: () => (turnInFlight ? { active: true } : undefined),
+			getTurnFailure: () => undefined,
+			runJob: (jobId: string, input?: unknown) => {
+				startedJobs.push({ jobId, input });
+			},
 			runTurn: async (_id: string, input: { type: string; text?: string }) => {
-				chat.messages = [
-					...chat.messages,
-					{ id: "u_turn", role: "user", content: input.text ?? "", timestamp: 2000 },
-					{
-						id: "a_turn",
-						role: "assistant",
-						api: "faux",
-						provider: "test",
-						model: "test",
-						stopReason: "stop",
-						timestamp: 2100,
-						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-						content: [{ type: "text", text: "Check row 8 carefully. Duration is negative for +200 bps, while positive convexity adds upward curvature. What sign should sit before 0.5 * C * dy^2?" }],
-					},
-				];
-				return new Response("ok", { status: 200 });
+				runTurnCalls++;
+				// Mirror real handleChatInput: returns { ok: true } immediately while turn settles asynchronously!
+				turnInFlight = true;
+				setTimeout(() => {
+					chat.messages = [
+						...chat.messages,
+						{ id: "u_turn", role: "user", content: input.text ?? "", timestamp: 2000 },
+						{
+							id: "a_turn",
+							role: "assistant",
+							api: "faux",
+							provider: "test",
+							model: "test",
+							stopReason: "stop",
+							timestamp: 2100,
+							usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+							content: [{ type: "text", text: "Check row 8 carefully. Duration is negative for +200 bps, while positive convexity adds upward curvature. What sign should sit before 0.5 * C * dy^2?" }],
+						},
+					];
+					turnInFlight = false;
+					emit("turn-settled", { chatId: chat.id });
+				}, 25);
+				return Response.json({ ok: true });
 			},
 			resolvePath: (raw: string) => {
 				if (raw.includes(".env")) throw new Error("Sensitive path blocked");
@@ -645,6 +698,7 @@ describe("Live Voice server token minting & canonical bridge", () => {
 			emitEvent: ((type: string, payload: unknown) => {
 				emittedEvents.push({ type, payload });
 			}) as typeof import("../src/core/events.ts").emit,
+			subscribeEvents: subscribe,
 		};
 
 		// 1. Digest must not leak explanation
@@ -652,32 +706,40 @@ describe("Live Voice server token minting & canonical bridge", () => {
 		assert.equal(digestRes.status, 200);
 		assert.equal(JSON.stringify(digestRes.body).includes("SECRET_BRIDGE_EXPLANATION"), false);
 
-		// 2. log_voice_exchange appends neutral marker WITHOUT breaking danglingQuestionOf!
-		const logRes = await handleLiveVoiceBridge(
-			{
-				action: "log_voice_exchange",
-				chatId: chat.id,
-				userTranscript: "Socrates, check row 8",
-				tutorTranscript: "Look at the sign on your convexity term.",
-				provider: "gemini",
-			},
+		// 2. While a question is pending, BOTH ask_reasoning_tutor and log_voice_exchange refuse 409 without corrupting the quiz!
+		const preCount = chat.messages.length;
+		const askPending = await handleLiveVoiceBridge(
+			{ action: "ask_reasoning_tutor", chatId: chat.id, learnerUtterance: "Tell me the answer" },
 			deps,
 		);
-		assert.equal(logRes.status, 200);
-		assert.equal(danglingQuestionOf(chat.messages)?.toolCallId, "q_pending", "voice exchange marker must stay neutral to pending questions");
-		const llmMsgs = toLlmMessages(chat.messages);
-		assert.ok(llmMsgs.some((m) => m.role === "user" && JSON.stringify(m.content).includes("Socrates, check row 8")));
+		assert.equal(askPending.status, 409);
+		assert.equal(askPending.body.ok, false);
+		assert.equal(askPending.body.reason, "question-pending");
+		assert.equal(runTurnCalls, 0);
+		assert.equal(chat.messages.length, preCount);
+		assert.equal(danglingQuestionOf(chat.messages)?.toolCallId, "q_pending");
 
-		// 3. request_visual creates a demo job and emits plugin-message notification
+		const logPending = await handleLiveVoiceBridge(
+			{ action: "log_voice_exchange", chatId: chat.id, userTranscript: "Thinking out loud", tutorTranscript: "Keep going" },
+			deps,
+		);
+		assert.equal(logPending.status, 409);
+		assert.equal(logPending.body.error, "question-pending");
+		assert.equal(chat.messages.length, preCount);
+
+		// 3. request_visual creates a demo job AND genuinely invokes runJob!
 		const visualRes = await handleLiveVoiceBridge(
 			{ action: "request_visual", chatId: chat.id, kind: "demo", title: "Bond Curve", prompt: "Interactive price-yield curve" },
 			deps,
 		);
 		assert.equal(visualRes.status, 200);
 		assert.equal(createdJobs[0]?.kind, "demo");
+		assert.equal(startedJobs.length, 1);
+		assert.equal(startedJobs[0]?.jobId, createdJobs[0]?.id);
+		assert.deepEqual(startedJobs[0]?.input, { title: "Bond Curve", brief: "Interactive price-yield curve" });
 		assert.ok(emittedEvents.some((e) => e.type === "plugin-message"));
 
-		// 4. read_source_page respects sensitive-path guard and queues pdf job on allowed file
+		// 4. read_source_page respects sensitive-path guard, creates pdf job, AND genuinely invokes runJob!
 		const blockedRes = await handleLiveVoiceBridge(
 			{ action: "read_source_page", chatId: chat.id, path: ".env", query: "secrets" },
 			deps,
@@ -689,8 +751,51 @@ describe("Live Voice server token minting & canonical bridge", () => {
 		);
 		assert.equal(pdfRes.status, 200);
 		assert.equal(createdJobs[1]?.kind, "pdf");
+		assert.equal(startedJobs.length, 2);
+		assert.equal(startedJobs[1]?.jobId, createdJobs[1]?.id);
+		assert.deepEqual(startedJobs[1]?.input, { path: "/safe/course/hull-ch4.pdf", question: "convexity formula" });
 
-		// 5. ask_reasoning_tutor dispatches through canonical turn runner and returns concise spoken cue
+		// Resolve the pending quiz so turns & voice logs are allowed
+		chat.messages = [
+			...chat.messages,
+			{
+				id: "tr_q_pending",
+				role: "toolResult",
+				toolCallId: "q_pending",
+				toolName: "quiz",
+				content: [{ type: "text", text: '{"answers":[{"label":"Positive (+)"}]}' }],
+				details: { kind: "quiz", questionText: "Which sign?", dontKnow: false, answers: [{ label: "Positive (+)" }], answeredAt: "2026-12-17T00:01:00Z" },
+				isError: false,
+				timestamp: 1500,
+			},
+		];
+
+		// 5. log_voice_exchange rejects 409 while a turn is running
+		turnInFlight = true;
+		const logBusy = await handleLiveVoiceBridge(
+			{ action: "log_voice_exchange", chatId: chat.id, userTranscript: "mid-turn", tutorTranscript: "wait" },
+			deps,
+		);
+		assert.equal(logBusy.status, 409);
+		assert.equal(logBusy.body.error, "turn-in-flight");
+		turnInFlight = false;
+
+		// 6. log_voice_exchange succeeds when idle with no pending question
+		const logRes = await handleLiveVoiceBridge(
+			{
+				action: "log_voice_exchange",
+				chatId: chat.id,
+				userTranscript: "Socrates, check row 8",
+				tutorTranscript: "Look at the sign on your convexity term.",
+				provider: "gemini",
+			},
+			deps,
+		);
+		assert.equal(logRes.status, 200);
+		const llmMsgs = toLlmMessages(chat.messages);
+		assert.ok(llmMsgs.some((m) => m.role === "user" && JSON.stringify(m.content).includes("Socrates, check row 8")));
+
+		// 7. ask_reasoning_tutor awaits async turn settlement and returns the NEW reply (never STALE_PREVIOUS_REPLY)!
 		const askRes = await handleLiveVoiceBridge(
 			{
 				action: "ask_reasoning_tutor",
@@ -703,9 +808,95 @@ describe("Live Voice server token minting & canonical bridge", () => {
 		assert.equal(askRes.status, 200);
 		assert.equal(askRes.body.mode, "dispatched");
 		assert.match(String(askRes.body.spokenCue), /row 8/i);
+		assert.equal(String(askRes.body.spokenCue).includes("STALE_PREVIOUS_REPLY"), false);
 
-		// Sanity check helper
-		const marker = newLiveVoiceExchangeMarker({ userTranscript: "Hi", tutorTranscript: "Hello" });
-		assert.equal(marker.customType, "live-voice-exchange");
+		// 8. If a turn settles with NO new assistant message, ask_reasoning_tutor MUST NOT return a stale old reply
+		const emptyReplyRes = await handleLiveVoiceBridge(
+			{ action: "ask_reasoning_tutor", chatId: chat.id, learnerUtterance: "silent turn" },
+			{
+				...deps,
+				runTurn: async () => Response.json({ ok: true }),
+			},
+		);
+		assert.equal(emptyReplyRes.status, 502);
+		assert.equal(emptyReplyRes.body.ok, false);
+		assert.equal(String(emptyReplyRes.body.spokenCue).includes("STALE_PREVIOUS_REPLY"), false);
+
+		// 9. failedResponseAtEnd & retryDrops skip live-voice-exchange markers
+		const failedMessages: LhMessage[] = [
+			{ id: "u_retry", role: "user", content: "Explain VaR", timestamp: 100 },
+			{
+				id: "a_err",
+				role: "assistant",
+				api: "faux",
+				provider: "test",
+				model: "test",
+				stopReason: "error",
+				errorMessage: "upstream 500",
+				timestamp: 200,
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				content: [],
+			},
+			newLiveVoiceExchangeMarker({ userTranscript: "Hi", tutorTranscript: "Hello" }),
+		];
+		assert.equal(failedResponseAtEnd(failedMessages)?.id, "a_err");
+		assert.equal(endsInFailedTurn(failedMessages), true);
+		assert.deepEqual([...retryDrops(failedMessages)], ["a_err"]);
+	});
+
+	it("enforces POST-only with Cache-Control: no-store on /api/live-voice/token", async () => {
+		assert.equal("GET" in tokenRoute, false, "GET handler must not be exported (POST-only CSRF protection)");
+		assert.equal(typeof tokenRoute.POST, "function");
+
+		const badJson = await tokenRoute.POST(
+			new Request("http://127.0.0.1:3000/api/live-voice/token", {
+				method: "POST",
+				body: "not-json",
+			}),
+		);
+		assert.equal(badJson.status, 400);
+		assert.equal(badJson.headers.get("cache-control"), "no-store");
+
+		const badProvider = await tokenRoute.POST(
+			new Request("http://127.0.0.1:3000/api/live-voice/token", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "unknown-provider" }),
+			}),
+		);
+		assert.equal(badProvider.status, 400);
+		assert.equal(badProvider.headers.get("cache-control"), "no-store");
+	});
+});
+
+describe("Mini-HUD /api/jobs payload parsing & seen-job dedup", () => {
+	it("parses { jobs, turnInFlight } object shape and only surfaces newly completed demo/visual jobs", () => {
+		const parsed = parseJobsPayload({
+			jobs: [
+				{ id: "job_old", kind: "demo", status: "done", input: { title: "Old Demo" } },
+				{ id: "job_run", kind: "demo", status: "running", input: { title: "Building Demo" } },
+				{ id: "job_pdf", kind: "pdf", status: "done", input: { title: "PDF" } },
+			],
+			turnInFlight: false,
+		});
+		assert.ok(parsed);
+		assert.equal(parsed.length, 3);
+		assert.equal(parseJobsPayload({ invalid: true }), null);
+
+		const seen = new Set<string>(["job_old"]);
+		// Old done job already seen, running job not done, pdf ignored -> null
+		assert.equal(findNewlyFinishedVisualJob(parsed, seen), null);
+
+		// When job_run transitions to done -> fires ONCE, then deduplicates
+		const afterDone = parseJobsPayload({
+			jobs: [
+				{ id: "job_old", kind: "demo", status: "done", input: { title: "Old Demo" } },
+				{ id: "job_run", kind: "demo", status: "done", input: { title: "Building Demo" } },
+			],
+			turnInFlight: false,
+		})!;
+		const firstHit = findNewlyFinishedVisualJob(afterDone, seen);
+		assert.deepEqual(firstHit, { jobId: "job_run", kind: "demo", title: "Building Demo" });
+		assert.equal(findNewlyFinishedVisualJob(afterDone, seen), null);
 	});
 });

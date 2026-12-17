@@ -153,6 +153,7 @@ function createMiniHudController({
 	getBackgroundColor = () => "#141414",
 	platform = process.platform,
 	openExternal = () => {},
+	reopenMainWindow = null,
 } = {}) {
 	let hudWindow = null;
 	let currentState = defaultHudState();
@@ -241,7 +242,10 @@ function createMiniHudController({
 	}
 
 	function focusMain() {
-		const target = mainWindows()[0];
+		let target = mainWindows()[0];
+		if (!target && typeof reopenMainWindow === "function") {
+			target = reopenMainWindow() ?? mainWindows()[0];
+		}
 		if (!target) return { focused: false };
 		if (target.isMinimized?.()) target.restore?.();
 		target.show?.();
@@ -267,7 +271,7 @@ function createMiniHudController({
 		for (const win of mainWindows()) {
 			try {
 				const url = win.webContents?.mainFrame?.url;
-				if (typeof url === "string" && new URL(url).origin !== origin) continue;
+				if (typeof url !== "string" || new URL(url).origin !== origin) continue;
 				win.webContents.send(IPC_CHANNELS.actionPush, action);
 			} catch {
 				/* ignore */

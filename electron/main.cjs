@@ -150,7 +150,7 @@ if (process.argv.includes("--browser-service")) {
 		app.quit();
 	} else {
 		app.on("second-instance", () => {
-			const win = BrowserWindow.getAllWindows()[0];
+			const win = primaryWindow();
 			if (win) {
 				if (win.isMinimized()) win.restore();
 				win.focus();
@@ -172,6 +172,11 @@ let wakeWord = null;
 let miniHud = null;
 const trustedAppWindows = new Set();
 let displayCapture = null;
+
+/** Return the first non-Mini-HUD application window, or null when none remain. */
+function primaryWindow() {
+	return BrowserWindow.getAllWindows().find((w) => w !== miniHud?.window && !w.isDestroyed?.()) ?? null;
+}
 
 // A GUI shell must never die to a stray exception (EPIPE dialogs, a race
 // in an event handler): the window + child server are the product, and
@@ -293,7 +298,7 @@ function waitUntilUp(url, tries = 150) {
 }
 
 function teardownDesktopHelpers() {
-	try { void wakeWord?.dispose(); } catch { /* ignore */ }
+	try { wakeWord?.killImmediate(); } catch { /* ignore */ }
 	try { miniHud?.dispose(); } catch { /* ignore */ }
 	try { globalShortcut?.unregisterAll?.(); } catch { /* ignore */ }
 }
@@ -399,6 +404,7 @@ function createWindow(url, beforeLoad) {
 	win.once("closed", () => {
 		trustedAppWindows.delete(win);
 		displayCapture?.clearSelectedSource(senderKey);
+		if (!primaryWindow()) miniHud?.close();
 	});
 	wc.on("did-navigate", () => {
 		displayCapture?.clearSelectedSource(senderKey);
@@ -681,7 +687,7 @@ function setupAutoUpdater() {
  * request until React subscribes, including when all macOS windows closed. */
 function checkForUpdatesFromMenu() {
 	try {
-		const win = BrowserWindow.getAllWindows()[0] ?? reopenWindow?.();
+		const win = primaryWindow() ?? reopenWindow?.();
 		if (win) {
 			if (win.isMinimized()) win.restore();
 			win.focus();
@@ -743,17 +749,17 @@ function installMenu() {
 				{
 					label: "Actual Size",
 					accelerator: "CommandOrControl+0",
-					click: () => applyZoom(BrowserWindow.getAllWindows()[0], 1),
+					click: () => { const win = primaryWindow(); if (win) applyZoom(win, 1); },
 				},
 				{
 					label: "Zoom In",
 					accelerator: "CommandOrControl+Plus",
-					click: () => zoomStep(BrowserWindow.getAllWindows()[0], +1),
+					click: () => { const win = primaryWindow(); if (win) zoomStep(win, +1); },
 				},
 				{
 					label: "Zoom Out",
 					accelerator: "CommandOrControl+-",
-					click: () => zoomStep(BrowserWindow.getAllWindows()[0], -1),
+					click: () => { const win = primaryWindow(); if (win) zoomStep(win, -1); },
 				},
 				{ type: "separator" },
 				{ role: "togglefullscreen" },
@@ -852,7 +858,7 @@ async function main() {
 		release: os.release(),
 	});
 	displayCapture.registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, trustedSender });
-	wakeWord = createWakeWordController({ dataDir, globalShortcut, logger: log });
+	wakeWord = createWakeWordController({ dataDir, resourcesPath: process.resourcesPath, globalShortcut, logger: log });
 	wakeWord.registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, trustedSender });
 	miniHud = createMiniHudController({
 		BrowserWindow,
@@ -862,6 +868,7 @@ async function main() {
 		getBackgroundColor: () => chromeColors(appearance).color,
 		platform: process.platform,
 		openExternal: openExternalLink,
+		reopenMainWindow: () => reopenWindow?.(),
 	});
 	miniHud.registerIPC({ ipcMain, BrowserWindow, trustedAppWindows, origin: new URL(url).origin, trustedSender });
 
@@ -947,7 +954,7 @@ async function main() {
 	});
 	reopenWindow = () => { chatgpt?.resume(); subscriptions?.resume(); return createWindow(url); };
 	app.on("activate", () => {
-		if (BrowserWindow.getAllWindows().length === 0) reopenWindow();
+		if (!primaryWindow()) reopenWindow();
 	});
 	createWindow(url, firstWindow => {
 		const fromFirstWindow = event => !firstWindow.isDestroyed() && event.sender === firstWindow.webContents &&

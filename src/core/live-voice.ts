@@ -187,7 +187,8 @@ export interface LiveVoiceStateMachineOptions {
 	now?: () => number;
 }
 
-const SLEEP_COMMAND_RE = /(?:^|[\s,.;:!?])(?:stand\s*by|go\s+to\s+sleep|sleep\s+now|sleep)(?:$|[\s,.;:!?])/i;
+const SLEEP_COMMAND_RE =
+	/^(?:(?:ok(?:ay)?|thanks?|thank\s+you|hey|alright|please)[,\s]+)*(?:(?:[\p{L}\p{N}'-]+(?:\s+[\p{L}\p{N}'-]+){0,2}\s*,\s*)?)(?:please\s+)?(?:stand\s*by(?:\s+for\s+now)?|go\s+to\s+sleep|sleep\s+now|mute\s+yourself|that'?s\s+all(?:\s+for\s+now)?)[.!?\s]*$/iu;
 
 /**
  * Pure deterministic controller for Wake-Word / Push-to-Talk / Open Live Voice.
@@ -456,6 +457,8 @@ export const FORBIDDEN_GRADING_KEYS = new Set([
 	"committed",
 	"solutionreveal",
 	"explanation",
+	"grading",
+	"verdict",
 ]);
 
 function isForbiddenGradingKey(key: string): boolean {
@@ -468,16 +471,26 @@ function isForbiddenGradingKey(key: string): boolean {
  * nested JSON-compatible structures (questions, tool payloads, metadata).
  */
 export function stripHiddenGradingFields<T>(value: T, depth = 0): T {
-	if (depth > 16 || value === null || value === undefined || typeof value !== "object") {
+	if (value === null || value === undefined || typeof value !== "object") {
 		return value;
 	}
+	// Fail closed beyond depth limit so deeply nested payloads can never bypass stripping.
+	if (depth > 16) {
+		return undefined as unknown as T;
+	}
 	if (Array.isArray(value)) {
-		return value.map((item) => stripHiddenGradingFields(item, depth + 1)) as unknown as T;
+		const out: unknown[] = [];
+		for (const item of value) {
+			const stripped = stripHiddenGradingFields(item, depth + 1);
+			if (stripped !== undefined) out.push(stripped);
+		}
+		return out as unknown as T;
 	}
 	const out: Record<string, unknown> = {};
 	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
 		if (isForbiddenGradingKey(key)) continue;
-		out[key] = stripHiddenGradingFields(entry, depth + 1);
+		const stripped = stripHiddenGradingFields(entry, depth + 1);
+		if (stripped !== undefined) out[key] = stripped;
 	}
 	return out as T;
 }
@@ -905,7 +918,11 @@ export function tokenizeWakePhrase(phrase: string, tokensText: string): WakePhra
 		unknownChars.push(...result.unknown);
 	}
 
-	const keywordsLine = tokens.length > 0 ? `${tokens.join(" ")} @${cleaned}` : `@${cleaned}`;
+	if (tokens.length === 0) {
+		throw new Error(`Wake phrase "${cleaned}" produced zero BPE tokens against tokens.txt.`);
+	}
+	const displayName = cleaned.replace(/\s+/g, "_");
+	const keywordsLine = `${tokens.join(" ")} @${displayName}`;
 	return {
 		phrase: cleaned,
 		tokens,

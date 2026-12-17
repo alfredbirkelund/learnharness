@@ -4,8 +4,9 @@
  * This is the ONLY Electron-side module that loads `sherpa-onnx-node` (KeywordSpotter).
  * Mirrors src/server/local-stt/worker.cjs process-isolation discipline.
  */
-const { createHash } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
+const { createRequire } = require("node:module");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -21,27 +22,88 @@ let spotter = null;
 let stream = null;
 let activeMode = "idle"; // "idle" | "sherpa-kws" | "test-fixture"
 let activePhrase = "Socrates";
+let activeDisplayName = "Socrates";
 let activeModelDir = null;
 let activeScore = 1.5;
 let activeThreshold = 0.25;
+let tempKeywordsDir = null;
 let tempKeywordsFile = null;
 let testDetector = null;
+let configuredModulePaths = [];
 
-function loadSherpa() {
-	if (!sherpaChecked) {
-		sherpaChecked = true;
+function candidateSherpaPaths(extraModulePaths = []) {
+	const dirs = [];
+	const seen = new Set();
+	const push = (p) => {
+		if (typeof p !== "string") return;
+		const trimmed = p.trim();
+		if (!trimmed || seen.has(trimmed)) return;
+		seen.add(trimmed);
+		dirs.push(trimmed);
+	};
+	if (Array.isArray(extraModulePaths)) {
+		for (const p of extraModulePaths) push(p);
+	}
+	for (const p of configuredModulePaths) push(p);
+	if (typeof process.resourcesPath === "string" && process.resourcesPath.trim()) {
+		push(path.join(process.resourcesPath, "server", "standalone", "node_modules"));
+		push(path.join(process.resourcesPath, "server", "standalone"));
+	}
+	return dirs;
+}
+
+/**
+ * Resolve `sherpa-onnx-node` from normal Node resolution first, then packaged
+ * extraResources paths (`<resourcesPath>/server/standalone/node_modules/sherpa-onnx-node`).
+ */
+function resolveSherpaModule(extraModulePaths = [], { skipDefaultRequire = false } = {}) {
+	const errors = [];
+	if (!skipDefaultRequire) {
 		try {
-			sherpaModule = require("sherpa-onnx-node");
+			return { mod: require("sherpa-onnx-node"), resolvedFrom: "default", error: null };
 		} catch (err) {
-			sherpaLoadError = err instanceof Error ? err.message : String(err);
-			sherpaModule = null;
+			errors.push(err instanceof Error ? err.message : String(err));
 		}
+	}
+	for (const dir of candidateSherpaPaths(extraModulePaths)) {
+		const attempts = [
+			() => {
+				const anchor = dir.endsWith("package.json") ? dir : path.join(dir, "package.json");
+				return createRequire(anchor)("sherpa-onnx-node");
+			},
+			() => {
+				const direct = dir.endsWith("sherpa-onnx-node") ? dir : path.join(dir, "sherpa-onnx-node");
+				return createRequire(__filename)(direct);
+			},
+		];
+		for (const attempt of attempts) {
+			try {
+				const mod = attempt();
+				if (mod) return { mod, resolvedFrom: dir, error: null };
+			} catch (err) {
+				errors.push(err instanceof Error ? err.message : String(err));
+			}
+		}
+	}
+	return { mod: null, resolvedFrom: null, error: errors[0] || "Unable to resolve sherpa-onnx-node" };
+}
+
+function loadSherpa(extraModulePaths = []) {
+	if (Array.isArray(extraModulePaths) && extraModulePaths.length > 0) {
+		configuredModulePaths = extraModulePaths.filter((p) => typeof p === "string" && p.trim());
+	}
+	if (sherpaModule) return sherpaModule;
+	if (!sherpaChecked || (Array.isArray(extraModulePaths) && extraModulePaths.length > 0)) {
+		sherpaChecked = true;
+		const resolved = resolveSherpaModule(extraModulePaths);
+		sherpaModule = resolved.mod;
+		sherpaLoadError = resolved.error;
 	}
 	return sherpaModule;
 }
 
-function sherpaInfo() {
-	const mod = loadSherpa();
+function sherpaInfo(extraModulePaths = []) {
+	const mod = loadSherpa(extraModulePaths);
 	return {
 		sherpaAvailable: typeof mod?.KeywordSpotter === "function",
 		sherpaVersion: typeof mod?.version === "string" ? mod.version : null,
@@ -142,10 +204,15 @@ function tokenizeWakePhrase(phrase, tokensText) {
 		}
 		tokens.push(...matched);
 	}
+	if (tokens.length === 0) {
+		throw new Error(`Wake phrase "${cleaned}" produced zero BPE tokens against tokens.txt.`);
+	}
+	const displayName = cleaned.replace(/\s+/g, "_");
 	return {
 		phrase: cleaned,
+		displayName,
 		tokens,
-		keywordsLine: tokens.length > 0 ? `${tokens.join(" ")} @${cleaned}` : `@${cleaned}`,
+		keywordsLine: `${tokens.join(" ")} @${displayName}`,
 	};
 }
 
@@ -172,14 +239,35 @@ function resolveKwsModelFiles(modelDir) {
 	}
 }
 
-function cleanupTempKeywords() {
-	if (!tempKeywordsFile) return;
-	try {
-		fs.rmSync(tempKeywordsFile, { force: true });
-	} catch {
-		/* best effort */
+function ensureTempKeywordsDir() {
+	if (!tempKeywordsDir) {
+		tempKeywordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-kws-"));
+		try {
+			fs.chmodSync(tempKeywordsDir, 0o700);
+		} catch {
+			/* best effort on non-POSIX */
+		}
 	}
-	tempKeywordsFile = null;
+	return tempKeywordsDir;
+}
+
+function cleanupTempKeywords({ removeDir = false } = {}) {
+	if (tempKeywordsFile) {
+		try {
+			fs.rmSync(tempKeywordsFile, { force: true });
+		} catch {
+			/* best effort */
+		}
+		tempKeywordsFile = null;
+	}
+	if (removeDir && tempKeywordsDir) {
+		try {
+			fs.rmSync(tempKeywordsDir, { recursive: true, force: true });
+		} catch {
+			/* best effort */
+		}
+		tempKeywordsDir = null;
+	}
 }
 
 /**
@@ -286,18 +374,23 @@ function createTestFixtureDetector(phrase) {
 	};
 }
 
-function initSherpaSpotter(modelDir, wakePhrase, score, threshold) {
+function initSherpaSpotter(modelDir, wakePhrase, score, threshold, extraModulePaths = []) {
 	const files = resolveKwsModelFiles(modelDir);
 	if (!files) return null;
-	const sherpa = loadSherpa();
+	const sherpa = loadSherpa(extraModulePaths);
 	if (!sherpa || typeof sherpa.KeywordSpotter !== "function") {
 		throw new Error("sherpa-onnx-node KeywordSpotter is unavailable.");
 	}
 	const tokensText = fs.readFileSync(files.tokens, "utf8");
 	const tokenized = tokenizeWakePhrase(wakePhrase, tokensText);
 	cleanupTempKeywords();
-	tempKeywordsFile = path.join(os.tmpdir(), `lh-kws-${process.pid}-${Date.now()}.txt`);
-	fs.writeFileSync(tempKeywordsFile, `${tokenized.keywordsLine}\n`, { encoding: "utf8", mode: 0o600 });
+	const dir = ensureTempKeywordsDir();
+	tempKeywordsFile = path.join(dir, `${randomUUID()}.txt`);
+	fs.writeFileSync(tempKeywordsFile, `${tokenized.keywordsLine}\n`, {
+		encoding: "utf8",
+		flag: "wx",
+		mode: 0o600,
+	});
 
 	spotter = new sherpa.KeywordSpotter({
 		featConfig: { sampleRate: SAMPLE_RATE, featureDim: 80 },
@@ -318,18 +411,21 @@ function initSherpaSpotter(modelDir, wakePhrase, score, threshold) {
 	});
 	stream = spotter.createStream();
 	activeMode = "sherpa-kws";
+	activeDisplayName = tokenized.displayName;
 	testDetector = null;
 	return { mode: activeMode, keywordsLine: tokenized.keywordsLine };
 }
 
 function handleInit(message) {
 	activePhrase = typeof message.wakePhrase === "string" && message.wakePhrase.trim() ? message.wakePhrase.trim() : "Socrates";
+	activeDisplayName = activePhrase.replace(/\s+/g, "_");
 	activeModelDir = typeof message.modelDir === "string" && message.modelDir.trim() ? message.modelDir.trim() : null;
 	activeScore = typeof message.score === "number" && Number.isFinite(message.score) ? message.score : 1.5;
 	activeThreshold = typeof message.threshold === "number" && Number.isFinite(message.threshold) ? message.threshold : 0.25;
+	const extraModulePaths = Array.isArray(message.extraModulePaths) ? message.extraModulePaths : [];
 
-	const info = sherpaInfo();
-	const realInit = activeModelDir ? initSherpaSpotter(activeModelDir, activePhrase, activeScore, activeThreshold) : null;
+	const info = sherpaInfo(extraModulePaths);
+	const realInit = activeModelDir ? initSherpaSpotter(activeModelDir, activePhrase, activeScore, activeThreshold, extraModulePaths) : null;
 	if (realInit) {
 		return {
 			ok: true,
@@ -342,6 +438,7 @@ function handleInit(message) {
 
 	if (process.env.LH_WAKE_WORD_TEST_MODE === "1" && typeof message.testFixturePhrase === "string" && message.testFixturePhrase.trim()) {
 		activePhrase = message.testFixturePhrase.trim();
+		activeDisplayName = activePhrase.replace(/\s+/g, "_");
 		spotter = null;
 		stream = null;
 		cleanupTempKeywords();
@@ -374,6 +471,7 @@ function handleSetPhrase(message) {
 	const nextPhrase = typeof message.wakePhrase === "string" && message.wakePhrase.trim() ? message.wakePhrase.trim() : "";
 	if (!nextPhrase) throw new Error("Wake phrase must be non-empty.");
 	activePhrase = nextPhrase;
+	activeDisplayName = activePhrase.replace(/\s+/g, "_");
 
 	if (activeMode === "sherpa-kws" && activeModelDir) {
 		const res = initSherpaSpotter(activeModelDir, activePhrase, activeScore, activeThreshold);
@@ -396,9 +494,10 @@ function handleAudio(message) {
 		while (spotter.isReady(stream)) {
 			spotter.decode(stream);
 			const result = spotter.getResult(stream);
-			const keyword = typeof result?.keyword === "string" ? result.keyword.trim() : "";
-			if (keyword) {
+			const rawKeyword = typeof result?.keyword === "string" ? result.keyword.trim() : "";
+			if (rawKeyword) {
 				spotter.reset(stream);
+				const keyword = rawKeyword === activeDisplayName ? activePhrase : rawKeyword;
 				send({ type: "detected", keyword, timestamp: Date.now() });
 			}
 		}
@@ -434,9 +533,10 @@ if (require.main === module) {
 				handleAudio(message);
 				if (id !== undefined) send({ id, ok: true });
 			} else if (type === "probe") {
-				send({ id, ok: true, ...sherpaInfo(), mode: activeMode, envKeys: Object.keys(process.env).sort() });
+				const extraModulePaths = Array.isArray(message.extraModulePaths) ? message.extraModulePaths : [];
+				send({ id, ok: true, ...sherpaInfo(extraModulePaths), mode: activeMode, envKeys: Object.keys(process.env).sort() });
 			} else if (type === "stop") {
-				cleanupTempKeywords();
+				cleanupTempKeywords({ removeDir: true });
 				send({ id, ok: true });
 				process.exit(0);
 			}
@@ -445,10 +545,10 @@ if (require.main === module) {
 		}
 	});
 	process.on("disconnect", () => {
-		cleanupTempKeywords();
+		cleanupTempKeywords({ removeDir: true });
 		process.exit(0);
 	});
-	process.on("exit", cleanupTempKeywords);
+	process.on("exit", () => cleanupTempKeywords({ removeDir: true }));
 }
 
 module.exports = {
@@ -458,4 +558,5 @@ module.exports = {
 	phraseAcousticFrequencies,
 	createTestFixtureDetector,
 	resolveKwsModelFiles,
+	resolveSherpaModule,
 };
